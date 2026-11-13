@@ -41,7 +41,7 @@ class FairDataPointRecordToPackageConverter:
                 items = list(parser.datasets(series_mapping=series_mapping))
                 self._report_series_left_out(guid, parser, series_mapping)
 
-            if not items or len(items) < 1:
+            if not items:
                 log.warning("No %s found in RDF", datatype)
                 return None  # Returning None instead of False for clarity
 
