@@ -85,9 +85,10 @@ For more information go to [GDI harvester information](https://genomicdatainfras
 
 Compatibility with core CKAN versions:
 
-| CKAN version    | Compatible? |
-|-----------------|-------------|
-| 2.10            | tested      |
+| CKAN version    | Compatible?                    |
+|-----------------|--------------------------------|
+| 2.11            | tested (CI runs on 2.11)       |
+| 2.10 and older  | not tested                     |
 
 ## Installation
 
@@ -108,7 +109,8 @@ To install gdi-userportal-ckanext-fairdatapoint:
    `/etc/ckan/default/ckan.ini`):
 
    - `fairdatapointharvester`: the FAIR data point harvester. Required to harvest.
-   - `fairdatapoint`: registers the extension's templates, public files and fanstatic resources with CKAN.
+   - `fairdatapoint`: registers the template, public and fanstatic directories of the extension with CKAN. They are
+     empty at the moment, so the harvester works without it.
 
 4. Restart CKAN. For example if you've deployed CKAN with Apache on Ubuntu:
 
@@ -177,15 +179,19 @@ do:
     pip install -e .
     pip install -r dev-requirements.txt
 
-Fairdatapoint plugin depends on `ckanext-scheming`, `ckanext-harvester` and `ckanext-dcat`. Make sure these are installed,
-otherwise run:
+Fairdatapoint plugin depends on `ckanext-scheming`, `ckanext-harvest` and `ckanext-dcat` (the
+[GDI User Portal fork](https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-dcat), not the upstream
+one). Make sure these are installed, otherwise run:
 
 ```commandline
-pip install -e 'git+https://github.com/ckan/ckanext-scheming.git@release-3.0.0#egg=ckanext-scheming[requirements]'
-pip install -e 'git+https://github.com/ckan/ckanext-harvest.git@v1.6.0#egg=ckanext-harvest[requirements]'
-pip install -e 'git+https://github.com/ckan/ckanext-dcat.git@v2.2.0#egg=ckanext-dcat'
-pip install -r https://raw.githubusercontent.com/ckan/ckanext-dcat/v2.2.0/requirements.txt
+pip install -e 'git+https://github.com/ckan/ckanext-scheming.git@release-3.1.0#egg=ckanext-scheming[requirements]'
+pip install -e 'git+https://github.com/ckan/ckanext-harvest.git@v1.6.1#egg=ckanext-harvest[requirements]'
+pip install -e 'git+https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-dcat.git@v2.5.1#egg=ckanext-dcat'
+pip install -r "${PIP_SRC:-$VIRTUAL_ENV/src}/ckanext-dcat/requirements.txt"
 ```
+
+These are the versions that the tests of CI install (`.github/workflows/test.yml`); take them from there if they
+have moved on. The metadata profiles described above need a release of the dcat fork that has them.
 
 ## Tests
 
@@ -202,13 +208,15 @@ CI runs the same command (`.github/workflows/test.yml`).
 
 ## Releasing a new version of ckanext-fairdatapoint
 
-Releases are made by the `Release` workflow (`.github/workflows/release.yml`), which is started by hand from
-the Actions tab with a version increment (`major`, `minor` or `patch`):
+Releases are made by the `Publish release` workflow (`.github/workflows/release.yml`), which is started by hand
+from the Actions tab with a version increment (`major`, `minor` or `patch`):
 
-1. It takes the latest tag (`vMAJOR.MINOR.PATCH`), increments the chosen part and pushes the new tag.
-2. It creates a GitHub release for the new tag with generated release notes.
+1. It runs an OSS Review Toolkit scan of the dependencies and stops when that reports issues.
+2. It takes the latest tag (`vMAJOR.MINOR.PATCH`), increments the chosen part and pushes the new tag.
+3. It creates a GitHub release for the new tag with generated release notes.
+4. It opens a pull request (`chore/<tag>`) that adds the release to `CHANGELOG.md`.
 
-The version in `setup.py` is not changed by the workflow.
+The tag is the version of a release. The `version` in `setup.py` is not changed by the workflow and does not follow it.
 
 ## License
 
