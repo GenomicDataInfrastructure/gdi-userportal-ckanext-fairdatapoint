@@ -23,7 +23,9 @@ class FairDataPointRecordToPackageConverter:
         self, guid: str, record: str, series_mapping=None
     ) -> Optional[Dict[str, Any]]:
         chain = self.profile.split() if isinstance(self.profile, str) else list(self.profile)
-        parser = FairDataPointRDFParser(profiles=chain)
+        # A value that is not an integer where one is expected is kept, so that the import can leave it out of the
+        # dataset and report it (ckanext.dcat.harvesters.invalid_values) instead of losing it unnoticed.
+        parser = FairDataPointRDFParser(profiles=chain, keep_invalid_values=True)
 
         try:
             parser.parse(record, _format="ttl")

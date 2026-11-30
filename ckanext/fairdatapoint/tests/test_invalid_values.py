@@ -130,3 +130,46 @@ def test_a_resource_with_an_invalid_value_is_created_without_it_and_the_resource
     assert ok is True
     assert created == [{"name": "Extract", "package_id": "pkg-id"}]
     assert "(resource Extract)" in warnings[0]
+
+
+class TestTheParserKeepsInvalidValues:
+    """Without this the parser leaves a bad number out and the import has nothing to report."""
+
+    def test_the_converter_creates_its_parser_to_keep_them(self):
+        from ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_to_package_converter import (
+            FairDataPointRecordToPackageConverter,
+        )
+
+        converter = FairDataPointRecordToPackageConverter(profile="fairdatapoint_dcat_ap")
+        guid = "catalog=https://example.org/catalog;dataset=https://example.org/dataset"
+
+        with patch(
+            "ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_to_package_converter.FairDataPointRDFParser"
+        ) as parser:
+            parser.return_value.datasets.return_value = iter([{"title": "T"}])
+            converter.record_to_package(guid, "<a> <b> <c> .")
+
+        assert parser.call_args.kwargs["keep_invalid_values"] is True
+
+    def test_the_catalog_profiles_get_the_flag_of_the_parser(self):
+        from rdflib import DCAT, RDF, URIRef
+
+        from ckanext.fairdatapoint.processors import FairDataPointRDFParser
+
+        seen = []
+
+        class Recorder:
+            def __init__(self, graph, compatibility_mode=False):
+                pass
+
+            def parse_dataset(self, catalog_dict, catalog_ref):
+                seen.append(self.keep_invalid_values)
+                return catalog_dict
+
+        parser = FairDataPointRDFParser(profiles=["fairdatapoint_dcat_ap"], keep_invalid_values=True)
+        parser._profiles = [Recorder]
+        parser.g.add((URIRef("http://example.org/c"), RDF.type, DCAT.Catalog))
+
+        list(parser.catalogs())
+
+        assert seen == [True]
