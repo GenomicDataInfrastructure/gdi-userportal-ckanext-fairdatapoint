@@ -93,9 +93,6 @@ A good bug report shouldn't leave others needing to chase you up for more inform
 <!-- omit in toc -->
 #### How Do I Submit a Good Bug Report?
 
-> Do not report security issues in the public issue tracker. Report them privately through a GitHub security advisory on the repository.
-<!-- You may add a PGP key to allow the messages to be sent encrypted as well. -->
-
 We use GitHub issues to track bugs and errors. If you run into an issue with the project:
 
 - Open an [Issue](https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint/issues/new). (Since we can't be sure at this point whether it is a bug or not, we ask you not to talk about a bug yet and not to label the issue.)
