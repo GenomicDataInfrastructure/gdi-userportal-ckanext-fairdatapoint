@@ -212,6 +212,24 @@ class TestChainComposition:
             "fairdatapoint_additive",
         ]
 
+    def test_the_additive_profile_has_to_be_installed_when_the_chain_needs_it(self):
+        installed = INSTALLED - {"fairdatapoint_additive"}
+
+        with pytest.raises(MetadataProfileError, match="'fairdatapoint_additive'.*is not installed"):
+            resolve_fdp_profile({"metadata_profile": "healthdcat_r8"}, BOTH, installed)
+
+    def test_the_additive_profile_is_not_asked_for_when_the_chain_already_has_an_fdp_profile(self):
+        installed = INSTALLED - {"fairdatapoint_additive"}
+
+        # gdi_current carries fairdatapoint_dcat_ap, and a raw chain is left as it was written
+        assert resolve_fdp_profile({"metadata_profile": "gdi_current"}, BOTH, installed).rdf_profiles == [
+            "fairdatapoint_dcat_ap",
+            "euro_dcat_ap_nl",
+        ]
+        assert resolve_fdp_profile({"profile": "euro_health_dcat_ap_r8"}, BOTH, installed).rdf_profiles == [
+            "euro_health_dcat_ap_r8"
+        ]
+
     def test_a_deployment_without_any_chain_is_an_error_not_the_parser_default(self):
         with pytest.raises(MetadataProfileError, match="No RDF profiles to parse with"):
             resolve_fdp_profile({}, {})
@@ -286,13 +304,55 @@ class TestHarvestJob:
         source = SimpleNamespace(id="source-1", url="https://fdp.example.org", config=json.dumps(source_config))
         return SimpleNamespace(id="job-1", source=source)
 
-    def gather(self, source_config, config=BOTH):
+    def gather(self, source_config, config=BOTH, installed=INSTALLED):
+        job = self.job(source_config)
+        if isinstance(source_config, str):  # a configuration kept as it was written, valid or not
+            job.source.config = source_config
         harvester = FairDataPointCivityHarvester()
         harvester._save_gather_error = mock.MagicMock()
         with mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=config)), \
+                mock.patch.object(harvester_module, "installed_rdf_profiles", return_value=installed), \
                 mock.patch.object(CivityHarvester, "gather_stage", return_value=["object-1"]) as gather:
-            result = harvester.gather_stage(self.job(source_config))
+            result = harvester.gather_stage(job)
         return harvester, gather, result
+
+    def failed_gather_error(self, source_config, **kwargs):
+        """The message of the gather error a source fails with; the gather stage itself must not run."""
+        harvester, gather, result = self.gather(source_config, **kwargs)
+
+        # Not an exception: the gather consumer of ckanext-harvest would stop on one.
+        assert result is None
+        gather.assert_not_called()
+        (message, job), _ = harvester._save_gather_error.call_args
+        assert job.id == "job-1"
+        return message
+
+    @pytest.mark.parametrize("config", ["{not json", "[]", '"gdi_current"'])
+    def test_a_stored_configuration_that_is_not_a_json_object_fails_the_job(self, config):
+        # validate_config refuses these on save, but a source saved before it did can hold anything
+        assert "configuration of the harvest source" in self.failed_gather_error(config)
+
+    def test_a_source_with_both_keys_fails_the_job(self):
+        message = self.failed_gather_error({"metadata_profile": "gdi_current", "profile": GDI_CHAIN})
+
+        assert "Both 'metadata_profile' and 'profile' are set" in message
+
+    def test_a_deployment_without_a_chain_fails_the_job_with_that_reason(self):
+        assert "No RDF profiles to parse with" in self.failed_gather_error({}, config={})
+
+    def test_a_profile_that_is_no_longer_installed_fails_the_job_not_every_dataset(self):
+        installed = INSTALLED - {"euro_health_dcat_ap_r8"}
+
+        message = self.failed_gather_error({"metadata_profile": "healthdcat_r8"}, installed=installed)
+
+        assert "not installed: euro_health_dcat_ap_r8" in message
+
+    def test_a_missing_additive_profile_fails_the_job(self):
+        installed = INSTALLED - {"fairdatapoint_additive"}
+
+        message = self.failed_gather_error({"metadata_profile": "healthdcat_r8"}, installed=installed)
+
+        assert "'fairdatapoint_additive'" in message and "not installed" in message
 
     def test_logs_the_effective_profile_for_a_source_without_one(self, caplog):
         with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
@@ -454,7 +514,48 @@ class TestConformanceWarning:
             )
 
         assert result is True
-        assert caplog.records == []
+        assert self.warnings(caplog) == []
+
+    def test_a_profile_the_action_does_not_report_is_said_not_to_be_checked(self, caplog):
+        # An absent profile must not read as "conformant": the check did not happen
+        only_gdi = {"access_layer": None, "profiles": {"gdi_current": {"conformant": True, "mandatory": 0, "missing": []}}}
+        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
+            result, _, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), action_result=only_gdi)
+
+        assert result is True
+        assert self.warnings(caplog) == [
+            "The conformance of dataset pkg-1 (harvest object object-1) was not checked:"
+            " gdi_metadata_profile_conformance does not report metadata profile 'healthdcat_r8'"
+        ]
+
+    def test_a_result_without_profiles_is_said_not_to_be_checked(self, caplog):
+        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
+            self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), action_result={"access_layer": None})
+
+        assert len(self.warnings(caplog)) == 1 and "was not checked" in self.warnings(caplog)[0]
+
+    def test_an_import_that_names_no_dataset_is_said_not_to_be_checked(self, caplog):
+        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
+            result, action, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}, package_id=None))
+
+        assert result is True
+        action.assert_not_called()
+        assert self.warnings(caplog) == [
+            "The conformance of harvest object object-1 was not checked: it names no dataset"
+        ]
+
+    def test_a_rollback_that_fails_too_still_never_fails_the_import(self, caplog):
+        broken = mock.MagicMock(return_value=mock.MagicMock(side_effect=RuntimeError("boom")))
+        with caplog.at_level(logging.INFO, logger=harvester_module.log.name), \
+                mock.patch.object(harvester_module, "model") as model:
+            model.Session.rollback.side_effect = RuntimeError("the database is gone")
+            result, _, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), get_action=broken)
+
+        assert result is True
+        assert self.warnings(caplog) == [
+            "Rolling back after the conformance check failed too: the database is gone",
+            "Could not compute the conformance of the dataset of harvest object object-1: boom",
+        ]
 
     def test_a_failing_check_never_fails_the_import(self, caplog):
         broken = mock.MagicMock(return_value=mock.MagicMock(side_effect=RuntimeError("boom")))
@@ -474,3 +575,18 @@ class TestConformanceWarning:
         assert result is True
         action.assert_not_called()
         assert len(self.warnings(caplog)) == 1 and "Could not compute" in self.warnings(caplog)[0]
+
+    def test_a_retired_profile_fails_the_object_instead_of_raising_out_of_the_import(self):
+        # Without the base import stage mocked: the profile is read when the import sets up its converter
+        harvester = FairDataPointCivityHarvester()
+        harvester._save_object_error = mock.MagicMock()
+        harvest_object = self.harvest_object({"metadata_profile": "healthdcat_r8"})
+        harvest_object.content = "<rdf/>"
+
+        with mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=ONLY_GDI)):
+            result = harvester.import_stage(harvest_object)
+
+        assert result is False
+        message, saved_for, stage = harvester._save_object_error.call_args[0]
+        assert "Metadata profile 'healthdcat_r8' is not enabled" in message
+        assert saved_for is harvest_object and stage == "Import"

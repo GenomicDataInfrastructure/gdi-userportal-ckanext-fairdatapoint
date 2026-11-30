@@ -53,4 +53,12 @@ def resolve_fdp_profile(
     if FDP_RDF_PROFILE in chain or FDP_ADDITIVE_RDF_PROFILE in chain:
         return resolved
 
+    # The chain itself was checked above; the profile appended here has to be checked as well, or an
+    # install that does not provide it fails once per dataset in the parser instead of here.
+    if installed is not None and FDP_ADDITIVE_RDF_PROFILE not in installed:
+        raise MetadataProfileError(
+            "The RDF profile '{0}', which every metadata profile of a FAIR data point source needs, "
+            "is not installed: reinstall ckanext-fairdatapoint".format(FDP_ADDITIVE_RDF_PROFILE)
+        )
+
     return replace(resolved, rdf_profiles=chain + [FDP_ADDITIVE_RDF_PROFILE])

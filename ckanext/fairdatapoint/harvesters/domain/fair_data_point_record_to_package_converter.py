@@ -6,6 +6,7 @@
 import logging
 from typing import Any, Dict, Optional, Sequence, Union
 
+from ckanext.dcat.profiles import DCAT
 from ckanext.dcat.processors import RDFParserException
 from ckanext.fairdatapoint.harvesters.domain.identifier import Identifier
 from ckanext.fairdatapoint.processors import FairDataPointRDFParser
@@ -38,6 +39,7 @@ class FairDataPointRecordToPackageConverter:
                 items = list(parser.dataset_series())
             else:
                 items = list(parser.datasets(series_mapping=series_mapping))
+                self._report_series_left_out(guid, parser, series_mapping)
 
             if not items or len(items) < 1:
                 log.warning("No %s found in RDF", datatype)
@@ -46,3 +48,24 @@ class FairDataPointRecordToPackageConverter:
             return items[0]  # Assuming single item per record
         except RDFParserException as e:
             raise Exception(f"Error parsing the RDF content [{record}]: {e}") from e
+
+    @staticmethod
+    def _report_series_left_out(guid, parser, series_mapping):
+        """
+        Say in the log which series of the dataset were not linked.
+
+        A dataset is linked only to the series this source has imported. The parser skips the others
+        without a word: a series of another source, one that failed to import, or one that is
+        imported after the dataset. The last one is linked on the next harvest.
+        """
+        mapped = set(series_mapping or {})
+        left_out = sorted(
+            {str(series) for series in parser.g.objects(None, DCAT.inSeries)} - mapped
+        )
+        if left_out:
+            log.warning(
+                "Dataset %s is in the series %s, which this source has not imported: the link is "
+                "left out and is made on the harvest that finds the series",
+                guid,
+                ", ".join(left_out),
+            )

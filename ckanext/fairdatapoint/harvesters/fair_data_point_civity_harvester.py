@@ -85,7 +85,11 @@ class FairDataPointCivityHarvester(CivityHarvester):
     def gather_stage(self, harvest_job):
         source = harvest_job.source
         try:
-            resolved = self._resolve_profile(self._get_harvest_config(source.config))
+            # Against the installed profiles too: one that is not installed would otherwise pass here
+            # and fail on every dataset in the import stage, after a fetch of each from the FDP.
+            resolved = self._resolve_profile(
+                self._get_harvest_config(source.config), installed_rdf_profiles()
+            )
         except MetadataProfileError as error:
             # No fallback to the main profile: it would change the shape of the data unnoticed. Fail
             # the job through a gather error: raising would stop ckanext-harvest's gather consumer.
@@ -131,10 +135,15 @@ class FairDataPointCivityHarvester(CivityHarvester):
         """
         try:
             if (
-                not harvest_object.package_id
-                or self._get_object_extra(harvest_object, "status") == "delete"
+                self._get_object_extra(harvest_object, "status") == "delete"
                 or Identifier(harvest_object.guid).get_id_type() != "dataset"
             ):
+                return
+            if not harvest_object.package_id:
+                log.warning(
+                    "The conformance of harvest object %s was not checked: it names no dataset",
+                    harvest_object.id,
+                )
                 return
             profile = self._resolve_profile(self._get_harvest_config(harvest_object.source.config)).name
             if not profile:  # a raw RDF chain names no profile to hold the dataset to
@@ -142,12 +151,25 @@ class FairDataPointCivityHarvester(CivityHarvester):
             try:
                 action = toolkit.get_action(CONFORMANCE_ACTION)
             except KeyError:  # the extension that computes conformance is not installed
+                log.debug("No action %s: the conformance of the datasets is not reported", CONFORMANCE_ACTION)
                 return
             result = action(
                 {"ignore_auth": True, "user": self._get_user_name()}, {"id": harvest_object.package_id}
             )
-            outcome = result["profiles"].get(profile)
-            if outcome and not outcome["conformant"]:
+            profiles = result.get("profiles") or {}
+            if profile not in profiles:
+                # Not "conformant": the action does not know the profile the source asks for
+                log.warning(
+                    "The conformance of dataset %s (harvest object %s) was not checked: %s does not"
+                    " report metadata profile '%s'",
+                    harvest_object.package_id,
+                    harvest_object.id,
+                    CONFORMANCE_ACTION,
+                    profile,
+                )
+                return
+            outcome = profiles[profile]
+            if not outcome["conformant"]:
                 shortfall = ", ".join(item["property"] for item in outcome["missing"]) or outcome.get("reason")
                 log.warning(
                     "Dataset %s (harvest object %s) does not conform to metadata profile '%s'"
@@ -161,7 +183,10 @@ class FairDataPointCivityHarvester(CivityHarvester):
         except Exception as error:  # the dataset is already stored; this is only a notice
             # The import committed already. A failed query must not leave the shared session
             # needing a rollback, because the harvester updates its harvest object next.
-            model.Session.rollback()
+            try:
+                model.Session.rollback()
+            except Exception as rollback_error:  # the database itself is the problem: still only a notice
+                log.warning("Rolling back after the conformance check failed too: %s", rollback_error)
             log.warning(
                 "Could not compute the conformance of the dataset of harvest object %s: %s",
                 harvest_object.id,
@@ -169,8 +194,8 @@ class FairDataPointCivityHarvester(CivityHarvester):
             )
 
     @staticmethod
-    def _resolve_profile(harvest_config_dict):
-        return resolve_fdp_profile(harvest_config_dict, toolkit.config)
+    def _resolve_profile(harvest_config_dict, installed=None):
+        return resolve_fdp_profile(harvest_config_dict, toolkit.config, installed)
 
     @staticmethod
     def info():

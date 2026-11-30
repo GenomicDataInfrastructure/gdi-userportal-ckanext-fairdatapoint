@@ -17,6 +17,7 @@ from ckan import model
 from sqlalchemy.exc import IntegrityError
 
 from ckanext.dcat.harvesters.invalid_values import call_dropping_invalid_values
+from ckanext.dcat.metadata_profiles import MetadataProfileError
 from ckanext.fairdatapoint.harvesters.domain.identifier import Identifier
 from ckanext.fairdatapoint.run_scope import start_run
 from ckanext.harvest.harvesters import HarvesterBase
@@ -194,10 +195,15 @@ class CivityHarvester(HarvesterBase):
 
         logger.debug("Starting fetch_stage for harvest object [%s]", harvest_object.id)
 
-        self.setup_record_provider(
-            harvest_object.source.url,
-            self._get_harvest_config(harvest_object.source.config),
-        )
+        try:
+            self.setup_record_provider(
+                harvest_object.source.url,
+                self._get_harvest_config(harvest_object.source.config),
+            )
+        except MetadataProfileError as error:
+            # Raising would make ckanext-harvest redeliver the message instead of failing the object.
+            self._save_object_error(str(error), harvest_object)
+            return False
 
         # Check harvest object status
         status = self._get_object_extra(harvest_object, "status")
@@ -283,17 +289,11 @@ class CivityHarvester(HarvesterBase):
         logger = logging.getLogger(__name__ + ".import_stage")
 
         logger.debug("Starting import stage for harvest_object [%s]", harvest_object.id)
-        # The harvester is a singleton: what belongs to this import is kept in a list that is passed on.
-        warnings = []
-
-        self.setup_record_to_package_converter(
-            harvest_object.source.url,
-            self._get_harvest_config(harvest_object.source.config),
-        )
 
         status = self._get_object_extra(harvest_object, "status")
 
         if status == "delete":
+            # A delete needs no profile: it must not fail because the profile of the source is gone.
             # Delete package
             context = {
                 "model": model,
@@ -318,6 +318,17 @@ class CivityHarvester(HarvesterBase):
                 harvest_object,
                 "Import",
             )
+            return False
+
+        try:
+            self.setup_record_to_package_converter(
+                harvest_object.source.url,
+                self._get_harvest_config(harvest_object.source.config),
+            )
+        except MetadataProfileError as error:
+            # The profile of the source was retired or its configuration broken after the gather stage.
+            # Raising would make ckanext-harvest redeliver the message instead of failing the object.
+            self._save_object_error(str(error), harvest_object, "Import")
             return False
 
         try:
@@ -346,6 +357,8 @@ class CivityHarvester(HarvesterBase):
                 package_dict = self.record_to_package_converter.record_to_package(
                     harvest_object.guid, str(harvest_object.content)
                 )
+            if not package_dict:
+                raise CivityHarvesterException("The record holds no {0}".format(datatype))
             package_dict.setdefault("extras", []).append({"key": "guid", "value": identifier_harvest_object.get_id_value()})
         except Exception as e:
             logger.error(
@@ -357,9 +370,6 @@ class CivityHarvester(HarvesterBase):
                 % (harvest_object.id, e),
                 harvest_object,
             )
-            return False
-
-        if not package_dict:
             return False
 
         # TODO Doesn't this mean a new name will be generated for each update? This should be a new which never ever
@@ -426,7 +436,7 @@ class CivityHarvester(HarvesterBase):
                 package_dict[ID] = str(uuid.uuid4())
                 
             package_id = self._create_or_update_package(
-                package_dict, "create", context, harvest_object, warnings
+                package_dict, "create", context, harvest_object
             )
 
         elif status == "change":
@@ -435,13 +445,13 @@ class CivityHarvester(HarvesterBase):
 
             # Update existing package
             package_id = self._create_or_update_package(
-                package_dict, "update", context, harvest_object, warnings
+                package_dict, "update", context, harvest_object
             )
 
         # In case of success (package_id is defined in that case), create the resources
         if package_id:
             if not self._create_resources(
-                resources, package_id, package_dict["title"], context, harvest_object, warnings
+                resources, package_id, package_dict["title"], context, harvest_object
             ):
                 return False
         else:
@@ -461,25 +471,12 @@ class CivityHarvester(HarvesterBase):
 
         model.Session.commit()
 
-        for warning in warnings:
-            self._save_object_error(warning, harvest_object, "Import")
-
         logger.debug("Finished import stage for harvest_object [%s]", harvest_object.id)
         return True
 
-    def _remember_warning(self, warning, warnings, harvest_object):
-        """
-        Keep a warning until the import has finished, because saving it earlier would commit half an
-        import. Without a list to keep it in, it is saved at once.
-        """
-        if warnings is None:
-            self._save_object_error(warning, harvest_object, "Import")
-        else:
-            warnings.append(warning)
-
 
     def _create_or_update_package(
-        self, package_dict, create_or_update, context, harvest_object, warnings=None
+        self, package_dict, create_or_update, context, harvest_object
     ):
         if "revision_id" in package_dict.keys():
             package_dict.pop("revision_id")
@@ -516,7 +513,9 @@ class CivityHarvester(HarvesterBase):
                     before_retry=save_reference if is_create else None,
                 )
                 if warning:
-                    self._remember_warning(warning, warnings, harvest_object)
+                    # At once: the package is committed by now, and a later step that fails must not
+                    # take the note that it was stored without a value with it.
+                    self._save_object_error(warning, harvest_object, "Import")
                 log.info(
                     "Successful [%s] for package with id [%s]", create_or_update, result
                 )
@@ -592,11 +591,13 @@ class CivityHarvester(HarvesterBase):
         return False
 
     def _create_resources(
-        self, resource_dicts, package_id, package_title, context, harvest_object, warnings=None
+        self, resource_dicts, package_id, package_title, context, harvest_object
     ):
         result = True
 
         for resource_dict in resource_dicts:
+            # Before the id is dropped below: it is what names a resource that has no name
+            resource_label = resource_dict.get("name") or resource_dict.get("id")
             if "id" in resource_dict.keys():
                 resource_dict.pop("id")
 
@@ -604,14 +605,13 @@ class CivityHarvester(HarvesterBase):
                 resource_dict.pop("revision_id")
 
             resource_dict["package_id"] = package_id
-            resource_label = resource_dict.get("name") or resource_dict.get("id")
             try:
                 resource_dict, warning = call_dropping_invalid_values(
                     toolkit.get_action("resource_create"), context, resource_dict
                 )
                 if warning:
-                    self._remember_warning(
-                        "%s (resource %s)" % (warning, resource_label), warnings, harvest_object
+                    self._save_object_error(
+                        "%s (resource %s)" % (warning, resource_label), harvest_object, "Import"
                     )
                 log.info(
                     "Created resource with id [%s]",
@@ -691,12 +691,23 @@ class CivityHarvester(HarvesterBase):
     @staticmethod
     def _get_harvest_config(config_str):
         """
-        Loads the source configuration JSON object into a dict for convenient access
-        """
-        config_dict = {}
+        Loads the source configuration JSON object into a dict for convenient access.
 
-        if config_str:
+        Raises MetadataProfileError when it is not a JSON object. A source saved before the
+        configuration was validated can hold anything, and every stage has to be able to report that
+        instead of raising out of a queue consumer.
+        """
+        if not config_str:
+            return {}
+
+        try:
             config_dict = json.loads(config_str)
+        except ValueError as error:
+            raise MetadataProfileError(
+                "The configuration of the harvest source is not valid JSON: {0}".format(error)
+            )
+        if not isinstance(config_dict, dict):
+            raise MetadataProfileError("The configuration of the harvest source must be a JSON object")
 
         return config_dict
 
