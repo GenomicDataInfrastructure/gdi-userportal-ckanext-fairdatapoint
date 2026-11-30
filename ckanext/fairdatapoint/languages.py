@@ -22,7 +22,7 @@ DEFAULT_LANGUAGES = ("en", "nl")
 DATASET_TYPE = "dataset"
 
 
-def _code(value) -> str:
+def language_code(value) -> str:
     """The primary subtag of a language code, lower case: ``nl_NL`` and ``NL`` give ``nl``."""
     if not isinstance(value, str):
         return ""
@@ -38,5 +38,5 @@ def resolve_languages() -> tuple[str, ...]:
         log.debug("Could not read the form languages of the dataset schema: %s", error)
         form_languages = None
 
-    extra = [_code(code) for code in form_languages] if isinstance(form_languages, (list, tuple)) else []
+    extra = [language_code(code) for code in form_languages] if isinstance(form_languages, (list, tuple)) else []
     return tuple(dict.fromkeys([*DEFAULT_LANGUAGES, *(code for code in extra if code)]))

@@ -1,0 +1,27 @@
+#SPDX-FileCopyrightText: 2026 Stichting Health-RI
+#
+#SPDX-License-Identifier: Apache-2.0
+
+# The smallest dataset schema with form languages: what the label languages are read from.
+scheming_version: 2
+dataset_type: dataset
+about: A dataset schema that offers a form in English, Dutch and German
+about_url: https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint
+
+form_languages: [en, nl, de]
+
+dataset_fields:
+
+- field_name: title
+  label: Title
+  preset: title
+
+- field_name: name
+  label: URL
+  preset: dataset_slug
+
+resource_fields:
+
+- field_name: url
+  label: URL
+  preset: resource_url_upload

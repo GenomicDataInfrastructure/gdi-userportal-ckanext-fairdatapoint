@@ -81,6 +81,8 @@ ACCESS_SERVICES_REPLACE_FIELDS = [
 # occurs in, so without this a source that has no (say) Dutch label would be asked for it over
 # and over. The cache lives for one harvest job only, see `run_scope`.
 UNAVAILABLE_LANGUAGES = "unavailable_languages"
+# Whether this run has said already that the dataset schema marks no terms (see `terms_in_package_dict`).
+SCHEMA_WITHOUT_TERMS_WARNED = "schema_without_terms_warned"
 
 
 def _without_unavailable_languages(
@@ -143,7 +145,9 @@ def resolve_labels(package_dict: dict) -> int:
 
     total_terms = terms_in_package_dict(package_dict)
     forget_finished_runs()
-    all_missing_languages = get_missing_languages(total_terms)
+    # Read once for the dataset: a read is a call of the schema action, and the steps below must agree
+    languages = list(resolve_languages())
+    all_missing_languages = get_missing_languages(total_terms, languages)
     missing_languages = _without_unavailable_languages(all_missing_languages)
     if len(missing_languages) < len(all_missing_languages):
         log.debug(
@@ -155,7 +159,7 @@ def resolve_labels(package_dict: dict) -> int:
         resolver = resolvable_label_resolver()
 
         for term in missing_languages:
-            extra_translations = resolver.load_and_translate_uri(term)
+            extra_translations = resolver.load_and_translate_uri(term, languages)
             translation_list.extend(extra_translations)
 
         _remember_unavailable_languages(missing_languages, translation_list)
@@ -358,8 +362,40 @@ def terms_in_package_dict(package_dict: dict) -> list[str]:
     """
     schema_terms = _terms_from_schema(package_dict)
     if schema_terms is not None:
-        return [term for term in schema_terms if _is_absolute_uri(term)]
+        terms = [term for term in schema_terms if _is_absolute_uri(term)]
+        if not terms:
+            _warn_when_the_schema_marks_nothing(package_dict)
+        return terms
 
+    return _terms_from_field_lists(package_dict)
+
+
+def _warn_when_the_schema_marks_nothing(package_dict: dict) -> None:
+    """Say, once per harvest run, that the schema answered with no terms for a dataset that has some.
+
+    An empty answer is final: a schema without `translate` marks means no labels are resolved. It is also
+    what an unreadable schema looks like from here, and then the labels would be lost without a trace.
+    """
+    unresolved = _terms_from_field_lists(package_dict)
+    if not unresolved:
+        return
+
+    warned = run_store(SCHEMA_WITHOUT_TERMS_WARNED, list)
+    if warned is not None:
+        if warned:
+            return
+        warned.append(True)
+    log.warning(
+        "The dataset schema marks no term to resolve, but the dataset has %d term(s) in fields that this "
+        "extension resolved before (for example %s): no labels are stored for them. Check the 'translate' "
+        "marks of the schema, and that it can be read",
+        len(unresolved),
+        unresolved[0],
+    )
+
+
+def _terms_from_field_lists(package_dict: dict) -> list[str]:
+    """The terms of a dataset from the field lists of this extension, which need no dataset schema."""
     term_list = []
     term_list = _select_and_append_values(package_dict, PACKAGE_REPLACE_FIELDS, term_list)
     resources = package_dict.get("resources")

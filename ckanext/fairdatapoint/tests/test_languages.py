@@ -36,6 +36,15 @@ def test_a_schema_that_cannot_be_read_keeps_english_and_dutch(error):
         assert resolve_languages() == ("en", "nl")
 
 
+@pytest.mark.ckan_config("ckan.plugins", "scheming_datasets")
+@pytest.mark.ckan_config("scheming.dataset_schemas", "ckanext.fairdatapoint:tests/test_data/scheming/schemas/form_languages.yaml")
+@pytest.mark.ckan_config("scheming.presets", "ckanext.scheming:presets.json")
+@pytest.mark.usefixtures("with_plugins")
+def test_the_form_languages_of_the_schema_scheming_serves_are_read():
+    # Not mocked: the action of scheming answers with the schema a deployment configures
+    assert resolve_languages() == ("en", "nl", "de")
+
+
 def test_the_dataset_schema_is_asked_for():
     asked = []
 

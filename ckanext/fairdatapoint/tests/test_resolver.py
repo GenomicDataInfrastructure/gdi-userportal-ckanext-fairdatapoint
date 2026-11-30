@@ -1104,6 +1104,81 @@ class TestWikidataCanonicalization:
         assert by_page_uri == by_entity_uri
 
 
+class TestLanguageTagsOfASource:
+    """A source tags its labels as it likes (`nl-NL`, `EN`); they count as the language they are in."""
+
+    SUBJECT = "http://example.com/term/1"
+    PREFIXES = "@prefix skos: <http://www.w3.org/2004/02/skos/core#> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> ."
+
+    def labels(self, statements, languages=None):
+        resolver = resolvable_label_resolver()
+        resolver.label_graph = Graph().parse(
+            data="%s <%s> %s ." % (self.PREFIXES, self.SUBJECT, statements), format="turtle"
+        )
+        return resolver.literal_dict_from_graph(self.SUBJECT, languages)
+
+    @pytest.mark.parametrize(
+        ["statements", "expected"],
+        [
+            ('skos:prefLabel "Gezondheid"@nl-NL', {"nl": "Gezondheid"}),
+            ('skos:prefLabel "Gezondheid"@NL', {"nl": "Gezondheid"}),
+            ('skos:prefLabel "Health"@en-GB', {"en": "Health"}),
+            ('skos:prefLabel "Health"@EN', {"en": "Health"}),
+            ('skos:prefLabel "Health"', {"en": "Health"}),
+            ('skos:prefLabel "Santé"@fr-FR', {}),
+        ],
+    )
+    def test_a_tag_counts_as_its_primary_language(self, statements, expected):
+        assert self.labels(statements) == expected
+
+    def test_a_form_language_is_kept_whatever_its_region(self):
+        statements = 'skos:prefLabel "Gesundheit"@de-DE, "Health"@en'
+
+        assert self.labels(statements, languages=("en", "nl", "de")) == {"de": "Gesundheit", "en": "Health"}
+        assert self.labels(statements) == {"en": "Health"}
+
+    @pytest.mark.parametrize(
+        "statements",
+        [
+            'skos:prefLabel "Gezondheid"@nl, "Gezondheid (Nederland)"@nl-NL',
+            'skos:prefLabel "Gezondheid (Nederland)"@nl-NL, "Gezondheid"@nl',
+        ],
+    )
+    def test_the_plain_tag_wins_over_one_with_a_region_whatever_the_order(self, statements):
+        assert self.labels(statements) == {"nl": "Gezondheid"}
+
+    def test_a_later_predicate_still_overwrites_an_earlier_one(self):
+        # skos:prefLabel is the most authoritative of the three, also when it only has a regional tag
+        statements = 'rdfs:label "label"@nl ; skos:prefLabel "voorkeurslabel"@nl-NL'
+
+        assert self.labels(statements) == {"nl": "voorkeurslabel"}
+
+    def test_the_label_is_stored_in_the_language_not_the_tag(self):
+        resolver = resolvable_label_resolver()
+        resolver.label_graph = Graph().parse(
+            data='%s <%s> skos:prefLabel "Gezondheid"@nl-NL .' % (self.PREFIXES, self.SUBJECT), format="turtle"
+        )
+
+        with patch("ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_graph"):
+            translations = resolver.load_and_translate_uri(self.SUBJECT)
+
+        assert translations == [{"term": self.SUBJECT, "term_translation": "Gezondheid", "lang_code": "nl"}]
+
+    def test_the_languages_handed_in_are_used_without_asking_the_schema(self):
+        resolver = resolvable_label_resolver()
+        resolver.label_graph = Graph().parse(
+            data='%s <%s> skos:prefLabel "Gesundheit"@de-DE .' % (self.PREFIXES, self.SUBJECT), format="turtle"
+        )
+
+        with patch("ckanext.fairdatapoint.resolver.resolve_languages") as read, patch(
+            "ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_graph"
+        ):
+            translations = resolver.load_and_translate_uri(self.SUBJECT, ["en", "de"])
+
+        read.assert_not_called()
+        assert [t["lang_code"] for t in translations] == ["de"]
+
+
 class TestSkipUrisPerHarvestJob:
     """URIs that failed to load are not tried again during one harvest job, and forgotten
     with it."""

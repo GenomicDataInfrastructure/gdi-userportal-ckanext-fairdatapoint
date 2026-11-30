@@ -25,7 +25,9 @@ TEST_DATA_DIRECTORY = Path(Path(__file__).parent.resolve(), "test_data")
 def field_lists():
     """The terms of a dataset from the field lists of this extension: the tests that use it are about what is
     done with the terms, and count the calls of the mocked actions (the schema is asked through one too)."""
-    with patch("ckanext.fairdatapoint.labels._terms_from_schema", return_value=None):
+    with patch("ckanext.fairdatapoint.labels._terms_from_schema", return_value=None), patch(
+        "ckanext.fairdatapoint.labels.resolve_languages", return_value=("en", "nl")
+    ):
         yield
 
 
@@ -53,6 +55,7 @@ def test_absolute_uri(uri, resolvable):
     assert _is_absolute_uri(uri) == resolvable
 
 
+@pytest.mark.usefixtures("field_lists")  # else it follows the dataset schema of the deployment it runs in
 def test_terms_in_package_dict():
     reference_package_dict = {
         "access_rights": [
@@ -317,6 +320,7 @@ class TestCollectValuesForField:
         assert result == ["http://example.com/role1", "http://example.com/role2"]
 
 
+@pytest.mark.usefixtures("field_lists")  # else it follows the dataset schema of the deployment it runs in
 class TestTermsInPackageDictWithResources:
     """Test terms_in_package_dict with resources and access_services"""
 
@@ -729,6 +733,56 @@ class TestTermsFromTheDatasetSchema:
         with self._action({"terms": []}):
             assert terms_in_package_dict(dict(self.PACKAGE)) == []
 
+    def test_the_answer_is_used_as_it_is_where_it_differs_from_the_field_lists(self):
+        # What the schema marks is what the catalogue shows as a label, so that is what is stored: the
+        # rights of an access service are in the field lists and not marked, an activity type is the reverse
+        package = {
+            "resources": [{"access_services": [{"rights": "http://example.com/rights"}]}],
+            "activity_type": "http://example.com/activity",
+        }
+
+        with self._action({"terms": ["http://example.com/activity"]}):
+            from_the_schema = terms_in_package_dict(dict(package))
+        with patch("ckanext.fairdatapoint.labels._terms_from_schema", return_value=None):
+            from_the_field_lists = terms_in_package_dict(dict(package))
+
+        assert from_the_schema == ["http://example.com/activity"]
+        assert from_the_field_lists == ["http://example.com/rights"]
+
+    def test_an_empty_answer_for_a_dataset_with_terms_is_said_in_the_log(self, caplog):
+        # The schema that cannot be read answers like a schema without marks: no labels, and no other trace
+        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+            assert terms_in_package_dict(dict(self.PACKAGE)) == []
+
+        assert len(caplog.records) == 1
+        message = caplog.records[0].getMessage()
+        assert "marks no term to resolve" in message and "http://example.com/theme" in message
+
+    def test_an_empty_answer_for_a_dataset_without_terms_is_not(self, caplog):
+        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+            assert terms_in_package_dict({"colour": "http://example.com/colour"}) == []
+
+        assert caplog.records == []
+
+    def test_an_answer_with_terms_is_not(self, caplog):
+        with self._action({"terms": ["http://example.com/theme"]}), caplog.at_level("WARNING", logger=labels.log.name):
+            terms_in_package_dict(dict(self.PACKAGE))
+
+        assert caplog.records == []
+
+    def test_the_empty_answer_is_said_once_per_harvest_run(self, caplog):
+        run_scope._run_stores.clear()
+        start_run("job-1")
+        try:
+            with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+                terms_in_package_dict(dict(self.PACKAGE))
+                terms_in_package_dict(dict(self.PACKAGE))
+        finally:
+            run_scope._run_stores.clear()
+            run_scope._current_run.set(None)
+
+        assert len(caplog.records) == 1
+
     @pytest.mark.parametrize("failure", [KeyError("gdi_terms_to_translate"), RuntimeError("no app")])
     def test_a_deployment_without_the_action_uses_the_field_lists(self, failure):
         with patch("ckanext.fairdatapoint.labels.toolkit.get_action", side_effect=failure):
@@ -751,3 +805,23 @@ class TestTermsFromTheDatasetSchema:
             terms = terms_in_package_dict(dict(self.PACKAGE))
 
         assert terms == ["http://example.com/theme"]
+
+
+@pytest.mark.usefixtures("field_lists")
+class TestTheLanguagesAreReadOnce:
+    """The languages come from the dataset schema through an action: a dataset reads them once, and every
+    step of its resolution uses that answer, so they cannot disagree and the action is not asked per term."""
+
+    TERMS = ["http://example.com/a", "http://example.com/b", "http://example.com/c"]
+
+    def test_one_read_serves_the_check_of_the_terms_and_the_fetch_of_each_one(self):
+        with patch("ckanext.fairdatapoint.labels.resolve_languages", return_value=("en", "nl", "de")) as read, patch(
+            "ckanext.fairdatapoint.labels.get_missing_languages", return_value={term: {"de"} for term in self.TERMS}
+        ) as missing, patch(
+            "ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_and_translate_uri", return_value=[]
+        ) as load, patch("ckan.plugins.toolkit.get_action"), patch.object(labels, "forget_finished_runs"):
+            resolve_labels({"theme": self.TERMS})
+
+        read.assert_called_once_with()
+        assert missing.call_args.args[1] == ["en", "nl", "de"]
+        assert [call.args[1] for call in load.call_args_list] == [["en", "nl", "de"]] * len(self.TERMS)

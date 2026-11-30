@@ -7,13 +7,13 @@ import ipaddress
 import logging
 import re
 import socket
-from typing import Callable
+from typing import Callable, Sequence
 
 import requests
 from rdflib import RDFS, SDO, SKOS, Graph, Literal, URIRef
 from urllib.parse import urljoin, urlparse
 from ckanext.fairdatapoint.harvesters.config import get_bioportal_api_key
-from ckanext.fairdatapoint.languages import resolve_languages
+from ckanext.fairdatapoint.languages import language_code, resolve_languages
 from ckanext.fairdatapoint.run_scope import run_store
 
 log = logging.getLogger(__name__)
@@ -261,7 +261,9 @@ class resolvable_label_resolver:
     def __init__(self) -> None:
         self.label_graph = Graph()
 
-    def literal_dict_from_graph(self, subject: str | URIRef) -> dict:
+    def literal_dict_from_graph(
+        self, subject: str | URIRef, languages: Sequence[str] | None = None
+    ) -> dict:
         """Turns a Graph into a dictionary with key: language, value: label
 
         This function traverses Graph g to find the labels for a given subject.
@@ -278,14 +280,20 @@ class resolvable_label_resolver:
         }
         ```
 
-        Literals without a language tag are normalized to `DEFAULT_LABEL_LANG`. Only the languages
-        of the catalogue (`resolve_languages`) will be included; others are skipped. If there are multiple
-        labels for the same language the last one seen will overwrite the previous.
+        Literals without a language tag are normalized to `DEFAULT_LABEL_LANG`. A language tag is
+        reduced to its primary subtag, like the languages of the catalogue are (`language_code`):
+        `@nl-NL` and `@NL` are Dutch. Only the languages of the catalogue (`resolve_languages`) will
+        be included; others are skipped. If there are multiple labels for the same language the last
+        one seen will overwrite the previous, except that of one predicate a label tagged with the
+        language itself (`@nl`) is kept over one with a region (`@nl-NL`).
 
         Parameters
         ----------
         subject : str | URIRef
             subject for which the label is to be extracted
+        languages : Sequence[str], optional
+            The language codes to keep, default is those of the catalogue. A caller that works on a
+            whole dataset reads them once and hands them on.
 
         Returns
         -------
@@ -293,23 +301,32 @@ class resolvable_label_resolver:
             Dictionary containing labels with language as key, localized label as value
         """
         lang_dict = dict()
-        languages = resolve_languages()
+        if languages is None:
+            languages = resolve_languages()
         subject = URIRef(_canonicalize_uri(str(subject)))
 
         # I am aware the dictionary gets overwritten. I am assuming SKOS.prefLabel is the most
         # "authortive" one and therefore it will overwrite the preceding labels.
         for label_predicate in [SDO.name, RDFS.label, SKOS.prefLabel]:
             if (subject, label_predicate, None) in self.label_graph:
+                # The labels of this predicate: the language, and whether its tag is the plain one
+                found: dict[str, tuple[object, bool]] = {}
                 # Check if it contains label_predicate for the subject
                 for x in self.label_graph.objects(
                     subject=subject,
                     predicate=label_predicate,
                 ):
-                    # Normalize missing language to DEFAULT_LABEL_LANG
-                    lang = x.language or DEFAULT_LABEL_LANG
+                    # Normalize missing language to DEFAULT_LABEL_LANG, and a regional tag to its language
+                    tag = x.language or DEFAULT_LABEL_LANG
+                    lang = language_code(tag)
                     # Only keep languages we explicitly support
-                    if lang in languages:
-                        lang_dict[lang] = x.value
+                    if lang not in languages:
+                        continue
+                    plain = tag.lower() == lang
+                    if lang in found and found[lang][1] and not plain:
+                        continue
+                    found[lang] = (x.value, plain)
+                lang_dict.update({lang: value for lang, (value, _) in found.items()})
 
         return lang_dict
 
@@ -583,13 +600,17 @@ class resolvable_label_resolver:
             skip_uris.add(uri_str)
         return self.label_graph
 
-    def load_and_translate_uri(self, subject_uri: str | URIRef) -> list[dict[str, str]]:
+    def load_and_translate_uri(
+        self, subject_uri: str | URIRef, languages: Sequence[str] | None = None
+    ) -> list[dict[str, str]]:
         """Loads the RDF graph for a given subject, extracts labels
 
         Parameters
         ----------
         subject_uri : str | URIRef
             Subject URI that the labels need to be extracted for
+        languages : Sequence[str], optional
+            The language codes to keep, default is those of the catalogue (see `literal_dict_from_graph`)
 
         Returns
         -------
@@ -600,8 +621,10 @@ class resolvable_label_resolver:
         # internally (see `_canonicalize_uri`), so translations still get stored
         # against the original, un-rewritten `subject_uri` below -- matching
         # whatever URI the harvested data actually references.
+        if languages is None:
+            languages = resolve_languages()
         self.load_graph(subject_uri)
-        translation_dict = self.literal_dict_from_graph(subject_uri)
+        translation_dict = self.literal_dict_from_graph(subject_uri, languages)
         ckan_translation_list = []
 
         """
@@ -613,7 +636,6 @@ class resolvable_label_resolver:
         term_translation (string) - the translation of the term, e.g. 'Liebesroman'
         lang_code (string) - the language code of the translation, e.g. 'de'
         """
-        languages = resolve_languages()
         for language, label in translation_dict.items():
             # only append allowed languages
             if language and language in languages:

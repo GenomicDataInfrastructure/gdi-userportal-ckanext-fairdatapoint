@@ -143,10 +143,14 @@ The setting can be overriden in the harvester profile, by setting `"resolve_labe
 Which values of a dataset are looked up is decided by the dataset schema, through the action
 `gdi_terms_to_translate` of ckanext-gdi-userportal: the values of the fields that the catalogue shows as a
 label, so every label it sends out is stored. A deployment without that extension uses the field lists in
-`labels.py`.
+`labels.py`. The answer of the action is final: a dataset schema that marks no field to translate means that no label
+is resolved, and the same holds for a schema that cannot be read. When the schema marks nothing for a dataset that has
+values in the fields of the lists, the log says so once per harvest run (a WARNING, "marks no term to resolve").
 
 The labels are stored in English, Dutch and every other language the dataset schema offers in its form
-(`form_languages`); no setting of this extension is needed for that.
+(`form_languages`); no setting of this extension is needed for that. A language tag of a source counts as its primary
+language: `@nl-NL`, `@NL` and `@nl` are all Dutch, and of two labels the one tagged `@nl` is kept. The languages are read
+once for each dataset.
 
 ## Developer installation
 
