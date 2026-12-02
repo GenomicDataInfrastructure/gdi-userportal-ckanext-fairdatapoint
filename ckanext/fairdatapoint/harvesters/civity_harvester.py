@@ -116,9 +116,11 @@ class CivityHarvester(HarvesterBase):
 
             guids_in_harvest_set = set(guids_in_harvest)
 
-            new = guids_in_harvest_set - guids_in_db
+            # Lists in the sorted order: a set would lose it, and a dataset imported before the series it is
+            # in would be left without the link until the next harvest.
+            new = [guid for guid in guids_in_harvest if guid not in guids_in_db]
             delete = guids_in_db - guids_in_harvest_set
-            change = guids_in_db & guids_in_harvest_set
+            change = [guid for guid in guids_in_harvest if guid in guids_in_db]
 
             for guid in new:
                 existing = (
@@ -622,6 +624,19 @@ class CivityHarvester(HarvesterBase):
                 self._save_object_error(
                     "Error creating resource [%s] for identifier [%s] [%r]"
                     % (package_title, harvest_object.id, e),
+                    harvest_object,
+                )
+                result = False
+            except Exception as e:
+                # Whatever else the action raises: out of the import stage it would be redelivered by
+                # ckanext-harvest and end as an errored object that says nothing. The package is stored by
+                # now, so this fails the object, with the dropped values saved above.
+                log.exception("Unexpected error creating resource [%s]", resource_label)
+                # The session may be left aborted by a failed flush; saving the error needs it usable
+                model.Session.rollback()
+                self._save_object_error(
+                    "Unexpected error creating resource [%s] for package [%s] and identifier [%s] [%r]"
+                    % (resource_label, package_title, harvest_object.id, e),
                     harvest_object,
                 )
                 result = False

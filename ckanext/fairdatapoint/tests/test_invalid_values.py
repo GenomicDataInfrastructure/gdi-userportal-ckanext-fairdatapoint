@@ -59,12 +59,13 @@ def _rejects_a_bad_number(created, returns=lambda data: data.get("id")):
 
 @pytest.fixture
 def harvester():
-    # A harvester is a singleton plugin: the same instance comes back, so reset what a test sets on it.
+    # A harvester is a singleton plugin: the same instance comes back, so what a test sets on it is taken
+    # off again, and the mock of the error saving is on the class for as long as the test runs.
     instance = _MinimalHarvester()
-    instance.package = None
-    instance.profile_error = None
-    instance._save_object_error = MagicMock()
-    return instance
+    with patch.object(_MinimalHarvester, "_save_object_error"):
+        yield instance
+    for name in ("package", "profile_error"):
+        vars(instance).pop(name, None)
 
 
 def _patch_get_action(action):
@@ -224,14 +225,37 @@ class TestImportStageKeepsTheWarnings:
         def resource_raises(context, data):
             raise toolkit.ObjectNotFound("gone")
 
-        with pytest.raises(toolkit.ObjectNotFound):
-            _import(
-                harvester,
-                self.with_bad_number(harvester),
-                {"package_create": _rejects_a_bad_number([]), "resource_create": resource_raises},
+        # The object fails and says why; an exception out of the stage would be redelivered and say nothing
+        result = _import(
+            harvester,
+            self.with_bad_number(harvester),
+            {"package_create": _rejects_a_bad_number([]), "resource_create": resource_raises},
+        )
+
+        messages = _saved_messages(harvester)
+        assert result is False
+        assert any(BAD_NUMBER in message for message in messages)
+        assert any("Unexpected error creating resource [R]" in message and "gone" in message for message in messages)
+
+    def test_a_resource_that_raises_does_not_stop_the_resources_after_it(self, harvester):
+        created = []
+
+        def second_only(context, data):
+            if data["name"] == "first":
+                raise RuntimeError("boom")
+            created.append(data["name"])
+            return dict(data)
+
+        with _patch_get_action(second_only), _patch_session() as session:
+            ok = harvester._create_resources(
+                [{"name": "first"}, {"name": "second"}], "pkg-id", "T", {"user": "u"}, MagicMock()
             )
 
-        assert any(BAD_NUMBER in message for message in _saved_messages(harvester))
+        assert ok is False
+        assert created == ["second"]
+        # a failed flush leaves the session aborted: it is rolled back before the error is saved
+        session.rollback.assert_called_once_with()
+        assert "Unexpected error creating resource [first]" in harvester._save_object_error.call_args[0][0]
 
     def test_a_dropped_value_is_reported_for_an_update(self, harvester):
         created = []
@@ -326,6 +350,58 @@ class TestImportStageWhenTheSourceCannotBeUsed:
 
         assert result is False
         assert "configuration of the harvest source" in harvester._save_object_error.call_args[0][0]
+
+
+class TestGatherCreatesTheSeriesFirst:
+    """A dataset is linked to the series its source imported before it: the series objects come first."""
+
+    SERIES = [f"dataseries=https://fdp.example.org/series/{n}" for n in range(12)]
+    DATASETS = [f"dataset=https://fdp.example.org/dataset/{n}" for n in range(12)]
+
+    def gather(self, harvester, in_db):
+        created = []
+
+        def harvest_object(guid, extras, **kwargs):
+            created.append((extras[0], guid))
+            return MagicMock(id=guid)
+
+        # Interleaved, and from a set as the record provider hands them over
+        in_harvest = {guid for pair in zip(self.DATASETS, self.SERIES) for guid in pair}
+        job = SimpleNamespace(id="job-1", source=SimpleNamespace(id="source-1", url="https://fdp.example.org", config=None))
+        harvester.record_provider = MagicMock()
+        harvester.record_provider.get_record_ids.return_value = iter(in_harvest)
+
+        with patch(f"{MODULE}.model") as model, patch(f"{MODULE}.HarvestObject", side_effect=harvest_object), \
+                patch(f"{MODULE}.HOExtra", side_effect=lambda key, value: value), \
+                patch.object(_MinimalHarvester, "_get_guids_to_package_ids_from_database", return_value=in_db):
+            model.Session.query.return_value.filter_by.return_value.first.return_value = None
+            harvester.gather_stage(job)
+
+        return created
+
+    @staticmethod
+    def position(created, status, guid):
+        return created.index((status, guid))
+
+    def assert_series_first(self, created, status):
+        of_status = [guid for s, guid in created if s == status]
+        kinds = ["series" if "dataseries=" in guid else "dataset" for guid in of_status]
+        assert kinds == sorted(kinds, key=lambda kind: kind != "series")
+        assert {"series", "dataset"} <= set(kinds)
+
+    def test_new_series_are_created_before_new_datasets(self, harvester):
+        created = self.gather(harvester, in_db={})
+
+        assert len(created) == 24
+        self.assert_series_first(created, "new")
+
+    def test_changed_series_are_created_before_changed_datasets(self, harvester):
+        in_db = {guid: f"pkg-{n}" for n, guid in enumerate(self.SERIES + self.DATASETS)}
+
+        created = self.gather(harvester, in_db=in_db)
+
+        assert len(created) == 24
+        self.assert_series_first(created, "change")
 
 
 class TestTheSourceConfiguration:
