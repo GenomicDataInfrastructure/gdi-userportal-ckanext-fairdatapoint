@@ -718,21 +718,6 @@ class TestUnavailableLanguagesCache:
         assert load.call_count == 1
 
 
-def test_the_dcat_harvester_hands_over_its_harvest_job():
-    from unittest.mock import MagicMock
-
-    from ckanext.fairdatapoint.harvesters import FairDataPointCivityHarvester
-
-    run_scope._current_run.set(None)
-    job = MagicMock(id="job-42")
-
-    url, errors = FairDataPointCivityHarvester().before_download("http://example.com", job)
-
-    assert (url, errors) == ("http://example.com", [])
-    assert run_scope.current_run() == "job-42"
-    run_scope._current_run.set(None)
-
-
 class TestTermsFromTheDatasetSchema:
     """The terms to resolve are the ones the dataset schema marks (ckanext-gdi-userportal answers that), and the
     field lists of this extension are what a deployment without it uses."""
