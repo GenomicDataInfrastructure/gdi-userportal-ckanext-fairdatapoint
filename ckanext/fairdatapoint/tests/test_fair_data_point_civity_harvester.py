@@ -116,7 +116,7 @@ class TestFairDataPointCivityHarvester(unittest.TestCase):
         harvest_url = "http://example.com"
         harvest_config_dict = {fair_data_point_civity_harvester.PROFILE: "test_profile"}
         harvester.setup_record_to_package_converter(harvest_url, harvest_config_dict)
-        mock_converter.assert_called_once_with("test_profile")
+        mock_converter.assert_called_once_with(["test_profile"])
 
     @patch(
         "ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_to_package_converter"

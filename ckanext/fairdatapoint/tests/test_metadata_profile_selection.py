@@ -20,6 +20,10 @@ from ckanext.dcat.profiles import base
 
 from ckanext.fairdatapoint.harvesters import fair_data_point_civity_harvester as harvester_module
 from ckanext.fairdatapoint.harvesters.civity_harvester import CivityHarvester
+from ckanext.fairdatapoint.harvesters.domain import fair_data_point_record_to_package_converter as converter_module
+from ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_to_package_converter import (
+    FairDataPointRecordToPackageConverter,
+)
 from ckanext.fairdatapoint.harvesters.fair_data_point_civity_harvester import (
     FairDataPointCivityHarvester,
 )
@@ -83,16 +87,57 @@ def run():
     """Parse the fixture record the way a harvest job does, for a source config and a deployment."""
     labels = mock.MagicMock()
 
-    def parse(source_config, config=BOTH):
+    def parse(source_config, config=BOTH, record=RECORD, guid=GUID):
         harvester = FairDataPointCivityHarvester()
         with mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=config)), \
                 mock.patch.object(base, "get_action", lambda name: lambda ctx, data: SCHEMA), \
                 mock.patch("ckanext.fairdatapoint.profiles.resolve_labels", labels):
             harvester.setup_record_to_package_converter("https://fdp.example.org", source_config)
-            return harvester.record_to_package_converter.record_to_package(GUID, RECORD)
+            return harvester.record_to_package_converter.record_to_package(guid, record)
 
     parse.labels = labels
     return parse
+
+
+class TestAValueThatIsNotAnIntegerIsKept:
+    """
+    The converter parses with keep_invalid_values, through the real profile chain of the source, so that the
+    import can leave the value out and report it. Without the flag the parser would drop it unnoticed.
+    """
+
+    PREFIXES = """
+@prefix dcat: <http://www.w3.org/ns/dcat#> .
+@prefix dct: <http://purl.org/dc/terms/> .
+@prefix healthdcatap: <http://healthdataportal.eu/ns/health#> .
+"""
+    DATASET = PREFIXES + """
+<https://fdp.example.org/dataset/1> a dcat:Dataset ;
+    dct:title "Dataset"@en ;
+    healthdcatap:numberOfRecords "%s" .
+"""
+    SERIES = PREFIXES + """
+<https://fdp.example.org/series/1> a dcat:DatasetSeries ;
+    dct:title "Series"@en ;
+    healthdcatap:numberOfRecords "%s" .
+"""
+    DATASET_GUID = "dataset=https://fdp.example.org/dataset/1"
+    SERIES_GUID = "dataseries=https://fdp.example.org/series/1"
+
+    @pytest.mark.parametrize("metadata_profile", [None, "gdi_current"])
+    def test_a_dataset_keeps_the_value(self, run, metadata_profile):
+        source = {"metadata_profile": metadata_profile} if metadata_profile else {}
+
+        dataset = run(source, record=self.DATASET % "lots", guid=self.DATASET_GUID)
+
+        assert dataset["number_of_records"] == "lots"
+
+    def test_a_dataset_reads_a_number_as_a_number(self, run):
+        assert run({}, record=self.DATASET % "12", guid=self.DATASET_GUID)["number_of_records"] == 12
+
+    def test_a_series_keeps_the_value(self, run):
+        series = run({}, record=self.SERIES % "lots", guid=self.SERIES_GUID)
+
+        assert series["number_of_records"] == "lots"
 
 
 class TestSourceWithoutAProfile:
@@ -182,13 +227,29 @@ class TestHealthDcatR8:
 
 
 class TestLegacyProfileKey:
-    def test_is_handed_to_the_converter_as_written(self):
+    @pytest.mark.parametrize(
+        "profile",
+        ["fairdatapoint_dcat_ap euro_dcat_ap_nl", "fairdatapoint_dcat_ap,euro_dcat_ap_nl", "fairdatapoint_dcat_ap, euro_dcat_ap_nl"],
+    )
+    def test_is_handed_to_the_converter_as_the_chain_dcat_resolved(self, profile):
+        # validate_config and the gather stage accept a chain split on commas as well as on spaces, so the
+        # converter has to get that same chain, not the string it would split on spaces only
         harvester = FairDataPointCivityHarvester()
         with mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=BOTH)), \
                 mock.patch.object(harvester_module, "FairDataPointRecordToPackageConverter") as converter:
-            harvester.setup_record_to_package_converter("https://fdp.example.org", {"profile": "fairdatapoint_dcat_ap"})
+            harvester.setup_record_to_package_converter("https://fdp.example.org", {"profile": profile})
 
-        converter.assert_called_once_with("fairdatapoint_dcat_ap")
+        converter.assert_called_once_with(["fairdatapoint_dcat_ap", "euro_dcat_ap_nl"])
+
+    def test_a_chain_with_commas_is_parsed_with_each_of_its_profiles(self):
+        converter = FairDataPointRecordToPackageConverter(
+            resolve_fdp_profile({"profile": "fairdatapoint_dcat_ap,euro_dcat_ap_nl"}, BOTH).rdf_profiles
+        )
+
+        with mock.patch.object(converter_module, "FairDataPointRDFParser") as parser:
+            converter.record_to_package("dataset=https://fdp.example.org/dataset/1", "<rdf/>")
+
+        assert parser.call_args.kwargs["profiles"] == ["fairdatapoint_dcat_ap", "euro_dcat_ap_nl"]
 
     def test_gets_no_fair_data_point_profile_added(self):
         resolved = resolve_fdp_profile({"profile": "euro_health_dcat_ap_r8"}, BOTH)
@@ -292,6 +353,17 @@ class TestValidateConfig:
         with pytest.raises(MetadataProfileError, match="not installed: euro_dcat_ap_9"):
             validate('{"profile": "fairdatapoint_dcat_ap euro_dcat_ap_9"}')
 
+    @pytest.mark.parametrize("value", ['"abc"', "null", '"1.5"', "[]"])
+    def test_rejects_a_request_timeout_that_is_not_an_integer(self, validate, value):
+        with pytest.raises(MetadataProfileError, match="request timeout.*must be an integer"):
+            validate('{"request_timeout": %s}' % value)
+
+    @pytest.mark.parametrize("value", ["25", '"25"'])
+    def test_accepts_a_request_timeout_that_is_an_integer(self, validate, value):
+        config = '{"request_timeout": %s}' % value
+
+        assert validate(config) == config
+
     @pytest.mark.parametrize("config", ["{not json", '["metadata_profile"]', '"gdi_current"'])
     def test_rejects_a_config_that_is_not_a_json_object(self, validate, config):
         with pytest.raises(ValueError, match="JSON"):
@@ -309,21 +381,23 @@ class TestHarvestJob:
         if isinstance(source_config, str):  # a configuration kept as it was written, valid or not
             job.source.config = source_config
         harvester = FairDataPointCivityHarvester()
-        harvester._save_gather_error = mock.MagicMock()
-        with mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=config)), \
+        # On the class and undone afterwards: a harvester is a singleton plugin, so what is set on the
+        # instance would stay for every test that follows.
+        with mock.patch.object(FairDataPointCivityHarvester, "_save_gather_error") as save_gather_error, \
+                mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=config)), \
                 mock.patch.object(harvester_module, "installed_rdf_profiles", return_value=installed), \
                 mock.patch.object(CivityHarvester, "gather_stage", return_value=["object-1"]) as gather:
             result = harvester.gather_stage(job)
-        return harvester, gather, result
+        return save_gather_error, gather, result
 
     def failed_gather_error(self, source_config, **kwargs):
         """The message of the gather error a source fails with; the gather stage itself must not run."""
-        harvester, gather, result = self.gather(source_config, **kwargs)
+        save_gather_error, gather, result = self.gather(source_config, **kwargs)
 
         # Not an exception: the gather consumer of ckanext-harvest would stop on one.
         assert result is None
         gather.assert_not_called()
-        (message, job), _ = harvester._save_gather_error.call_args
+        (message, job), _ = save_gather_error.call_args
         assert job.id == "job-1"
         return message
 
@@ -383,18 +457,41 @@ class TestHarvestJob:
             "RDF profiles: fairdatapoint_dcat_ap, from: profile"
         ) in caplog.messages
 
+    @pytest.mark.parametrize("value", ['"abc"', "null", '"1.5"'])
+    def test_a_timeout_that_is_not_an_integer_fails_the_job(self, value):
+        # asint raises ValueError for these, which the gather stage proper would not catch
+        message = self.failed_gather_error('{"request_timeout": %s}' % value)
+
+        assert "request timeout" in message and "must be an integer" in message
+
+    @pytest.mark.parametrize("value", ['"abc"', "null"])
+    def test_a_timeout_that_is_not_an_integer_fails_the_object_in_the_fetch_stage(self, value):
+        harvest_object = SimpleNamespace(
+            id="object-1",
+            guid=GUID,
+            extras=[SimpleNamespace(key="status", value="new")],
+            source=SimpleNamespace(id="source-1", url="https://fdp.example.org", config='{"request_timeout": %s}' % value),
+        )
+
+        with mock.patch.object(FairDataPointCivityHarvester, "_save_object_error") as save_object_error:
+            # Not an exception: ckanext-harvest redelivers the message of a fetch stage that raises.
+            result = FairDataPointCivityHarvester().fetch_stage(harvest_object)
+
+        assert result is False
+        assert "must be an integer" in save_object_error.call_args[0][0]
+
     def test_a_profile_retired_since_the_source_was_saved_fails_the_job_without_a_fallback(self):
         harvester = FairDataPointCivityHarvester()
-        harvester._save_gather_error = mock.MagicMock()
 
-        with mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=ONLY_GDI)), \
+        with mock.patch.object(FairDataPointCivityHarvester, "_save_gather_error") as save_gather_error, \
+                mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=ONLY_GDI)), \
                 mock.patch.object(CivityHarvester, "gather_stage") as gather:
             # Not an exception: the gather consumer of ckanext-harvest would stop on one.
             result = harvester.gather_stage(self.job({"metadata_profile": "healthdcat_r8"}))
 
         assert result is None
         gather.assert_not_called()
-        (message, job), _ = harvester._save_gather_error.call_args
+        (message, job), _ = save_gather_error.call_args
         assert "source-1" in message
         assert "Metadata profile 'healthdcat_r8' is not enabled on this deployment. Enabled: gdi_current" in message
         assert job.id == "job-1"
@@ -427,10 +524,11 @@ class TestConformanceWarning:
 
     def import_(self, harvest_object, action_result=None, super_result=True, config=BOTH, get_action=None):
         harvester = FairDataPointCivityHarvester()
-        harvester._get_user_name = lambda: "site-user"
         action = mock.MagicMock(return_value=action_result or self.SHORT)
         get_action = get_action or mock.MagicMock(return_value=action)
-        with mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=config, get_action=get_action)), \
+        # On the class and undone afterwards: a harvester is a singleton plugin
+        with mock.patch.object(FairDataPointCivityHarvester, "_get_user_name", return_value="site-user"), \
+                mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=config, get_action=get_action)), \
                 mock.patch.object(CivityHarvester, "import_stage", return_value=super_result):
             result = harvester.import_stage(harvest_object)
         return result, action, get_action
@@ -579,14 +677,14 @@ class TestConformanceWarning:
     def test_a_retired_profile_fails_the_object_instead_of_raising_out_of_the_import(self):
         # Without the base import stage mocked: the profile is read when the import sets up its converter
         harvester = FairDataPointCivityHarvester()
-        harvester._save_object_error = mock.MagicMock()
         harvest_object = self.harvest_object({"metadata_profile": "healthdcat_r8"})
         harvest_object.content = "<rdf/>"
 
-        with mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=ONLY_GDI)):
+        with mock.patch.object(FairDataPointCivityHarvester, "_save_object_error") as save_object_error, \
+                mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=ONLY_GDI)):
             result = harvester.import_stage(harvest_object)
 
         assert result is False
-        message, saved_for, stage = harvester._save_object_error.call_args[0]
+        message, saved_for, stage = save_object_error.call_args[0]
         assert "Metadata profile 'healthdcat_r8' is not enabled" in message
         assert saved_for is harvest_object and stage == "Import"

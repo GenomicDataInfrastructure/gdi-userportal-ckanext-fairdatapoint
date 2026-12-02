@@ -10,7 +10,6 @@ from ckan.plugins import implements, toolkit
 
 from ckanext.dcat.interfaces import IDCATRDFHarvester
 from ckanext.dcat.metadata_profiles import (
-    ORIGIN_RDF_PROFILE,
     MetadataProfileError,
     installed_rdf_profiles,
 )
@@ -50,14 +49,31 @@ class FairDataPointCivityHarvester(CivityHarvester):
         start_run(harvest_job.id)
         return url, []
 
+    @staticmethod
+    def _request_timeout(harvest_config_dict):
+        """
+        The request timeout of the source, else of the deployment.
+
+        A value that is not an integer raises MetadataProfileError, like the rest of a configuration the stages
+        cannot use: every stage reports that, where the ValueError of ``asint`` would escape it and make
+        ckanext-harvest redeliver the message (fetch) or stop its gather consumer (gather).
+        """
+        try:
+            return get_harvester_int_setting(
+                harvest_config_dict, REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT
+            )
+        except (TypeError, ValueError):
+            raise MetadataProfileError(
+                "The request timeout ('{0}' of the harvest source, else ckanext.fairdatapoint.{0}) "
+                "must be an integer".format(REQUEST_TIMEOUT)
+            )
+
     def setup_record_provider(self, harvest_url, harvest_config_dict):
         # Harvest catalog config can be set on global CKAN level, but can be overriden by harvest config
         harvest_catalogs = get_harvester_setting(
             harvest_config_dict, HARVEST_CATALOG, False
         )
-        request_timeout = get_harvester_int_setting(
-            harvest_config_dict, REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT
-        )
+        request_timeout = self._request_timeout(harvest_config_dict)
 
         self.record_provider = FairDataPointRecordProvider(
             harvest_url,
@@ -77,8 +93,9 @@ class FairDataPointCivityHarvester(CivityHarvester):
             if not isinstance(config_dict, dict):
                 raise ValueError("The configuration must be a JSON object")
 
-        # Only the profile is validated here; the other keys keep being read leniently.
+        # The profile and the request timeout are validated here; the other keys keep being read leniently.
         resolve_fdp_profile(config_dict, toolkit.config, installed_rdf_profiles())
+        self._request_timeout(config_dict)
 
         return config
 
@@ -87,9 +104,11 @@ class FairDataPointCivityHarvester(CivityHarvester):
         try:
             # Against the installed profiles too: one that is not installed would otherwise pass here
             # and fail on every dataset in the import stage, after a fetch of each from the FDP.
-            resolved = self._resolve_profile(
-                self._get_harvest_config(source.config), installed_rdf_profiles()
-            )
+            config_dict = self._get_harvest_config(source.config)
+            resolved = self._resolve_profile(config_dict, installed_rdf_profiles())
+            # The record provider is set up from the same configuration in the gather stage proper, which
+            # raises for a timeout that is not an integer: check it here, where the error is reported.
+            self._request_timeout(config_dict)
         except MetadataProfileError as error:
             # No fallback to the main profile: it would change the shape of the data unnoticed. Fail
             # the job through a gather error: raising would stop ckanext-harvest's gather consumer.
@@ -109,15 +128,11 @@ class FairDataPointCivityHarvester(CivityHarvester):
         return super().gather_stage(harvest_job)
 
     def setup_record_to_package_converter(self, harvest_url, harvest_config_dict):
+        # The chain as ckanext-dcat resolved it, also for a raw `profile` of the source: that is split on
+        # commas as well as spaces, which the converter would not do with the string as written.
         resolved = self._resolve_profile(harvest_config_dict)
 
-        if resolved.origin == ORIGIN_RDF_PROFILE:
-            # The raw RDF profile chain of the source, handed over as it was written.
-            profile = harvest_config_dict.get(PROFILE)
-        else:
-            profile = resolved.rdf_profiles
-
-        self.record_to_package_converter = FairDataPointRecordToPackageConverter(profile)
+        self.record_to_package_converter = FairDataPointRecordToPackageConverter(resolved.rdf_profiles)
 
     def import_stage(self, harvest_object):
         outcome = super().import_stage(harvest_object)
