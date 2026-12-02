@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Callable
 from urllib.parse import urlparse
 
 from ckan.plugins import toolkit
@@ -101,14 +102,22 @@ def _without_unavailable_languages(
 
 
 def _remember_unavailable_languages(
-        missing_languages: dict[str, set[str]], translations: list[dict[str, str]]
+        missing_languages: dict[str, set[str]],
+        translations: list[dict[str, str]],
+        is_unreachable: Callable[[str], bool] = lambda term: False,
 ) -> None:
-    """Remembers, for this run, the missing languages the source did not return"""
+    """Remembers, for this run, the missing languages the source did not return
+
+    A term whose label could not be fetched (the host did not answer, or answered with a server error) is not
+    remembered: that says nothing about the languages the source has, and the next dataset asks again.
+    """
     unavailable = run_store(UNAVAILABLE_LANGUAGES, dict)
     if unavailable is None:
         return
 
     for term, languages in missing_languages.items():
+        if is_unreachable(term):
+            continue
         returned = {t.get("lang_code") for t in translations if t.get("term") == term}
         not_returned = languages - returned
         if not_returned:
@@ -127,7 +136,7 @@ NESTED_FIELD_TRANSLATIONS = {
 }
 
 
-def resolve_labels(package_dict: dict) -> int:
+def resolve_labels(package_dict: dict) -> int | None:
     """Resolves labels and updates the database
 
     Parameters
@@ -137,8 +146,9 @@ def resolve_labels(package_dict: dict) -> int:
 
     Returns
     -------
-    int
-        Number of successfully resolved labels, -1 if none needed to be resolved
+    int | None
+        Number of successfully resolved labels, -1 if none needed to be resolved, None if CKAN reported an
+        error while storing them
 
     """
     translation_list = []
@@ -155,44 +165,38 @@ def resolve_labels(package_dict: dict) -> int:
             len(all_missing_languages) - len(missing_languages),
         )
 
-    if missing_languages:
-        resolver = resolvable_label_resolver()
-
-        for term in missing_languages:
-            extra_translations = resolver.load_and_translate_uri(term, languages)
-            translation_list.extend(extra_translations)
-
-        _remember_unavailable_languages(missing_languages, translation_list)
-
-        # Check if there is actually translations in the list
-        if translation_list:
-            # term_translation_update is a privileged function
-            # Thank god CKAN is like Hollywood OS and we can just override
-            # Only store the languages a term is missing: a translation that is already
-            # known (and possibly curated) is left as it is.
-            filtered_translation_list = [
-                t
-                for t in translation_list
-                if t.get("lang_code") in missing_languages.get(t.get("term"), ())
-            ]
-
-            if not filtered_translation_list:
-                return 0
-
-
-            updated_labels = toolkit.get_action("term_translation_update_many")(
-                {"ignore_auth": True, "defer_commit": True},
-                {"data": filtered_translation_list},
-            )
-
-            if "success" not in updated_labels:
-                log.error("Error updating labels: %s", updated_labels)
-            else:
-                return len(filtered_translation_list)
-        else:
-            return 0
-    else:
+    if not missing_languages:
         return -1
+
+    resolver = resolvable_label_resolver()
+
+    for term in missing_languages:
+        extra_translations = resolver.load_and_translate_uri(term, languages)
+        translation_list.extend(extra_translations)
+
+    _remember_unavailable_languages(missing_languages, translation_list, resolver.is_unreachable)
+
+    # Only store the languages a term is missing: a translation that is already
+    # known (and possibly curated) is left as it is.
+    filtered_translation_list = [
+        t
+        for t in translation_list
+        if t.get("lang_code") in missing_languages.get(t.get("term"), ())
+    ]
+    if not filtered_translation_list:
+        return 0
+
+    # term_translation_update is a privileged function
+    # Thank god CKAN is like Hollywood OS and we can just override
+    updated_labels = toolkit.get_action("term_translation_update_many")(
+        {"ignore_auth": True, "defer_commit": True},
+        {"data": filtered_translation_list},
+    )
+
+    if "success" not in updated_labels:
+        log.error("Error updating labels: %s", updated_labels)
+        return None
+    return len(filtered_translation_list)
 
 
 def get_missing_languages(
@@ -376,15 +380,17 @@ def _warn_when_the_schema_marks_nothing(package_dict: dict) -> None:
     An empty answer is final: a schema without `translate` marks means no labels are resolved. It is also
     what an unreadable schema looks like from here, and then the labels would be lost without a trace.
     """
+    # The flag first: the scan of the field lists is the work, and a run that has said it needs no more of it
+    warned = run_store(SCHEMA_WITHOUT_TERMS_WARNED, set)
+    if warned and True in warned:
+        return
+
     unresolved = _terms_from_field_lists(package_dict)
     if not unresolved:
         return
 
-    warned = run_store(SCHEMA_WITHOUT_TERMS_WARNED, list)
     if warned is not None:
-        if warned:
-            return
-        warned.append(True)
+        warned.add(True)
     log.warning(
         "The dataset schema marks no term to resolve, but the dataset has %d term(s) in fields that this "
         "extension resolved before (for example %s): no labels are stored for them. Check the 'translate' "
