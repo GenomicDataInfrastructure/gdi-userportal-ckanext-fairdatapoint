@@ -121,10 +121,10 @@ class FAIRDataPointAdditiveProfile(RDFProfile):
     """
     The FAIR data point behaviour without a health profile of its own.
 
-    Purely additive, like EuropeanDCATAPNLProfile: it parses nothing from the RDF and does
-    not extend another profile, so it never re-derives what an earlier profile in the
-    chain computed. Put it last in the chain, after the health profile of the metadata
-    profile a FAIR data point source selects.
+    Additive, like EuropeanDCATAPNLProfile: it does not extend another profile and does not
+    call super(), so it never re-derives what an earlier profile in the chain computed. It
+    only cleans up the dataset the earlier profiles parsed. Put it last in the chain, after
+    the health profile of the metadata profile a FAIR data point source selects.
     """
 
     def parse_dataset(self, dataset_dict: Dict, dataset_ref: URIRef) -> Dict:

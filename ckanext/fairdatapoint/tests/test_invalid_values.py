@@ -4,8 +4,8 @@
 
 """
 A harvested dataset or distribution that holds a value CKAN rejects is imported without that value.
-Each dropped value is saved as a warning on the harvest object as soon as the value is dropped, so
-that a later step of the import failing does not take it along.
+Each dropped value is saved as an error of the harvest object as soon as the value is dropped (ckanext-harvest
+has no warning level), so that a later step of the import failing does not take it along.
 """
 
 from types import SimpleNamespace
@@ -111,7 +111,7 @@ def test_a_dataset_with_an_invalid_value_is_created_without_it(harvester):
     assert created == [{"id": "pkg-id", "name": "n", "title": "T"}]
 
 
-def test_the_warning_is_saved_at_once(harvester):
+def test_the_dropped_value_is_saved_as_an_error_at_once(harvester):
     harvest_object = MagicMock()
     package = {"id": "pkg-id", "name": "n", "title": "T", "number_of_records": "lots"}
 
@@ -283,7 +283,7 @@ class TestImportStageKeepsTheWarnings:
         assert result is True
         assert [BAD_NUMBER in message for message in _saved_messages(harvester)] == [True]
 
-    def test_the_warnings_of_one_import_do_not_reach_the_next(self, harvester):
+    def test_the_errors_saved_for_one_import_do_not_reach_the_next(self, harvester):
         # The harvester is one instance for all imports of a consumer.
         actions = {"package_create": _rejects_a_bad_number([]), "resource_create": lambda c, d: dict(d)}
 

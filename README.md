@@ -40,8 +40,10 @@ A harvest source picks one of the metadata profiles the deployment enables (`GDI
 - A profile that is not enabled, or an RDF profile that is not installed, is rejected when the source is saved (the
   message names the enabled profiles). One that is retired or removed afterwards fails the harvest job with a gather
   error, with no fallback to the main profile. The same goes for a source configuration that is not a JSON object
-  (a source saved before this was checked). An object that was queued before the profile went away fails with an import
-  error; deletes still run, because they need no profile.
+  (a source saved before this was checked) and for a `request_timeout` that is not an integer, which is also rejected
+  when the source is saved. An object that was queued before the profile went away fails with an import error; deletes
+  still run, because they need no profile. A source configuration that is not a JSON object or has a `request_timeout`
+  that is not an integer also fails the object in the fetch stage.
 - The FAIR data point clean-up (tags, labels) runs whichever profile is selected. `gdi_current` already includes it
   (`fairdatapoint_dcat_ap`); for other profiles `fairdatapoint_additive` is added after the profile's own RDF profiles.
 - When `ckanext-gdi-userportal` is installed, the import stage logs a WARNING for each dataset that does not conform
@@ -52,12 +54,14 @@ A harvest source picks one of the metadata profiles the deployment enables (`GDI
   import names no dataset). A source with a raw `profile` chain names no profile to check.
 - A value CKAN rejects (for example a `number_of_records` that is not a number) is left out and the dataset is
   imported without it. Each dropped value is saved as an error of the harvest object, as soon as it is dropped;
-  ckanext-harvest has no warning level, so such a dataset counts as errored in the harvest report.
+  ckanext-harvest has no warning level, so such a dataset counts as errored in the harvest report. A resource that
+  cannot be created fails the object with that error, whatever it is, and the resources after it are still created.
 - A dataset is linked to the dataset series that the same source imported. A series that this source has not imported
   yet, or at all, is named in a WARNING in the log, and the link is made on the harvest that finds the series.
 
-The older `profile` key still works as an explicit override. It is a space-separated chain of RDF profile names (for
-example `"fairdatapoint_dcat_ap euro_dcat_ap_nl"`), used exactly as written. Setting both `metadata_profile` and
+The older `profile` key still works as an explicit override. It is a chain of RDF profile names separated by spaces or
+commas (for example `"fairdatapoint_dcat_ap euro_dcat_ap_nl"`), read the way ckanext-dcat reads it, and no profile is
+added to it. Setting both `metadata_profile` and
 `profile` is rejected, and `profile` is checked against the installed RDF profiles when the source is saved.
 
 To run the harvester from the command line:
