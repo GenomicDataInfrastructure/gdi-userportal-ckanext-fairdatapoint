@@ -375,10 +375,14 @@ def terms_in_package_dict(package_dict: dict) -> list[str]:
 
 
 def _warn_when_the_schema_marks_nothing(package_dict: dict) -> None:
-    """Say, once per harvest run, that the schema answered with no terms for a dataset that has some.
+    """Say that the schema answered with no term to resolve for a dataset that has some in the field lists.
 
-    An empty answer is final: a schema without `translate` marks means no labels are resolved. It is also
-    what an unreadable schema looks like from here, and then the labels would be lost without a trace.
+    Once per harvest run, and for every dataset when no run is known (nothing keeps count then).
+
+    An answer without terms is final: a schema without `translate` marks means no labels are resolved. It is
+    also what an action that swallows a read error answers, which cannot be told from a schema without marks,
+    and then the labels would be lost without a trace. (An action that raises, or answers with something that is
+    not a list, falls back to the field lists instead, see `_terms_from_schema`.)
     """
     # The flag first: the scan of the field lists is the work, and a run that has said it needs no more of it
     warned = run_store(SCHEMA_WITHOUT_TERMS_WARNED, set)

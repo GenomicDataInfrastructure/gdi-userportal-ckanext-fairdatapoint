@@ -143,14 +143,22 @@ The setting can be overriden in the harvester profile, by setting `"resolve_labe
 Which values of a dataset are looked up is decided by the dataset schema, through the action
 `gdi_terms_to_translate` of ckanext-gdi-userportal: the values of the fields that the catalogue shows as a
 label, so every label it sends out is stored. A deployment without that extension uses the field lists in
-`labels.py`. The answer of the action is final: a dataset schema that marks no field to translate means that no label
-is resolved, and the same holds for a schema that cannot be read. When the schema marks nothing for a dataset that has
-values in the fields of the lists, the log says so once per harvest run (a WARNING, "marks no term to resolve").
+`labels.py`. The answer of the action is final when it is a list: a dataset schema that marks no field to translate
+(an empty list) means that no label is resolved. When the action is not installed, raises (a WARNING says so) or does not
+answer with a list of terms, the field lists are used. When the schema marks nothing that can be resolved for a dataset
+that has values in the fields of the lists, the log says so once per harvest run, or for every dataset when no harvest
+job is known (a WARNING, "marks no term to resolve"). That is also what an action that swallows a read error looks like.
 
 The labels are stored in English, Dutch and every other language the dataset schema offers in its form
-(`form_languages`); no setting of this extension is needed for that. A language tag of a source counts as its primary
-language: `@nl-NL`, `@NL` and `@nl` are all Dutch, and of two labels the one tagged `@nl` is kept. The languages are read
-once for each dataset.
+(`form_languages`); no setting of this extension is needed for that. When the schema action fails, English and Dutch
+are used and a WARNING says so. A language tag of a source counts as its primary language: `@nl-NL`, `@NL` and `@nl`
+are all Dutch (and `pt-BR` and `pt-PT` are one language). Of several labels in a language the one tagged `@nl` is kept
+over one with a region, and of labels that rank alike the one with the lowest tag and then the lowest text, so the
+label does not depend on the order the source lists them in. The languages are read once for each dataset.
+
+A label that cannot be fetched because the host does not answer (no connection, a timeout, a server error) is asked
+for again for the next dataset. A label the source does not have (not found, refused, not RDF) is not asked for again
+in the same harvest run.
 
 ## Developer installation
 

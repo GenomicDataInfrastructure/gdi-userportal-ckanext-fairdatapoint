@@ -785,7 +785,7 @@ class TestTermsFromTheDatasetSchema:
         assert from_the_field_lists == ["http://example.com/rights"]
 
     def test_an_empty_answer_for_a_dataset_with_terms_is_said_in_the_log(self, caplog):
-        # The schema that cannot be read answers like a schema without marks: no labels, and no other trace
+        # An action that swallows a read error answers like a schema without marks: no labels, and no other trace
         with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
             assert terms_in_package_dict(dict(self.PACKAGE)) == []
 
