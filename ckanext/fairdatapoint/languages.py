@@ -32,11 +32,25 @@ def language_code(value) -> str:
 def resolve_languages() -> tuple[str, ...]:
     """The language codes to resolve labels in: English, Dutch and the form languages of the schema."""
     try:
-        schema = toolkit.get_action("scheming_dataset_schema_show")({}, {"type": DATASET_TYPE})
-        form_languages = schema.get("form_languages") if isinstance(schema, dict) else None
-    except Exception as error:  # no scheming, no such schema: the defaults are right
-        log.debug("Could not read the form languages of the dataset schema: %s", error)
-        form_languages = None
+        action = toolkit.get_action("scheming_dataset_schema_show")
+    except Exception as error:  # not registered (no scheming), or no CKAN application to ask: the defaults are right
+        log.debug("Cannot ask for the form languages of the dataset schema: %s", error)
+        action = None
+    form_languages = None
+    if action is not None:
+        try:
+            schema = action({}, {"type": DATASET_TYPE})
+            form_languages = schema.get("form_languages") if isinstance(schema, dict) else None
+        except toolkit.ObjectNotFound:  # no schema of this type: the defaults are right
+            pass
+        except Exception as error:
+            # A schema that is there but cannot be read (a database error, a broken schema) shrinks the
+            # languages to the defaults: labels in the form languages are not stored, and that is said.
+            log.warning(
+                "Could not read the form languages of the dataset schema, using %s: %s",
+                ", ".join(DEFAULT_LANGUAGES),
+                error,
+            )
 
     extra = [language_code(code) for code in form_languages] if isinstance(form_languages, (list, tuple)) else []
     return tuple(dict.fromkeys([*DEFAULT_LANGUAGES, *(code for code in extra if code)]))

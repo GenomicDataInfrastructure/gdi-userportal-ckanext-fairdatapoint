@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Stichting Health-RI
 #
 # SPDX-License-Identifier: AGPL-3.0-only
+import logging
 from unittest.mock import patch
 
 import pytest
+from ckan.plugins import toolkit
 
 from ckanext.fairdatapoint.languages import resolve_languages
 
@@ -19,6 +21,8 @@ def _schema(schema):
         ({"form_languages": ["en", "nl"]}, ("en", "nl")),
         ({"form_languages": ["en", "de"]}, ("en", "nl", "de")),
         ({"form_languages": ["nl_NL", "FR", " de-AT "]}, ("en", "nl", "fr", "de")),
+        # two regions of one language are one language
+        ({"form_languages": ["pt-BR", "pt-PT"]}, ("en", "nl", "pt")),
         ({"form_languages": ["", None, 5]}, ("en", "nl")),
         ({}, ("en", "nl")),
         ({"form_languages": "de"}, ("en", "nl")),
@@ -31,9 +35,46 @@ def test_the_languages_are_english_dutch_and_the_form_languages_of_the_schema(sc
 
 
 @pytest.mark.parametrize("error", [KeyError("no such action"), RuntimeError("no app"), Exception("anything")])
-def test_a_schema_that_cannot_be_read_keeps_english_and_dutch(error):
-    with patch("ckanext.fairdatapoint.languages.toolkit.get_action", side_effect=error):
+def test_an_action_that_cannot_be_asked_keeps_english_and_dutch(error, caplog):
+    # scheming is not installed, or there is no CKAN application: nothing to say about that
+    with patch("ckanext.fairdatapoint.languages.toolkit.get_action", side_effect=error), caplog.at_level(
+        logging.INFO, logger="ckanext.fairdatapoint.languages"
+    ):
         assert resolve_languages() == ("en", "nl")
+
+    assert caplog.records == []
+
+
+def test_a_schema_that_does_not_exist_keeps_english_and_dutch_quietly(caplog):
+    def no_such_schema(context, data):
+        raise toolkit.ObjectNotFound("Unknown dataset schema")
+
+    with patch("ckanext.fairdatapoint.languages.toolkit.get_action", return_value=no_such_schema), caplog.at_level(
+        logging.INFO, logger="ckanext.fairdatapoint.languages"
+    ):
+        assert resolve_languages() == ("en", "nl")
+
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("error", [RuntimeError("the database is gone"), ValueError("a broken schema")])
+def test_a_schema_that_cannot_be_read_keeps_english_and_dutch_and_says_so(error, caplog):
+    def broken(context, data):
+        raise error
+
+    with patch("ckanext.fairdatapoint.languages.toolkit.get_action", return_value=broken), caplog.at_level(
+        logging.INFO, logger="ckanext.fairdatapoint.languages"
+    ):
+        assert resolve_languages() == ("en", "nl")
+
+    # a failure of the schema action is not the same as a deployment without a schema: labels in the form
+    # languages are lost, and the operator reads why
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+        (
+            logging.WARNING,
+            "Could not read the form languages of the dataset schema, using en, nl: %s" % error,
+        )
+    ]
 
 
 @pytest.mark.ckan_config("ckan.plugins", "scheming_datasets")
