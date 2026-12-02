@@ -32,9 +32,9 @@ _last_run_check = 0.0
 def start_run(run_id: str | None) -> None:
     """Marks the harvest job (run) whose labels are being resolved
 
-    When the run changes, the caches of runs that have finished are dropped. This is called
-    for every record, so the database is only asked again when the run changes. Without a
-    run, nothing is cached per run.
+    This is called for every record. When the run changes, the caches of runs that have
+    finished are dropped; otherwise `forget_finished_runs` asks the database at most once
+    every `RUN_CHECK_INTERVAL` seconds. Without a run, nothing is cached per run.
 
     Parameters
     ----------

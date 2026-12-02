@@ -42,8 +42,9 @@ log = logging.getLogger(__name__)
 
 
 class FairDataPointCivityHarvester(CivityHarvester):
-    # ckanext-dcat calls before_download on every IDCATRDFHarvester plugin when a job of its RDF
-    # harvester starts. That is how this extension learns the job, to scope its label caches to it.
+    # ckanext-dcat's RDF harvester calls before_download on every IDCATRDFHarvester plugin when one of its
+    # own jobs starts. The jobs of this harvester do not go through that harvester: they set the run in
+    # the import stage (see CivityHarvester.import_stage), where the label caches are scoped to it.
     implements(IDCATRDFHarvester, inherit=True)
 
     def before_download(self, url, harvest_job):

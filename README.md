@@ -61,8 +61,8 @@ A harvest source picks one of the metadata profiles the deployment enables (`GDI
 
 The `profile` key still works as an explicit override. It is a chain of RDF profile names separated by spaces or
 commas (for example `"fairdatapoint_dcat_ap euro_dcat_ap_nl"`), read the way ckanext-dcat reads it, and no profile is
-added to it. Setting both `metadata_profile` and
-`profile` is rejected, and `profile` is checked against the installed RDF profiles when the source is saved.
+added to it. Setting both `metadata_profile` and `profile` is rejected, and `profile` is checked against the installed
+RDF profiles when the source is saved.
 
 To run a harvest source from the command line:
 
@@ -123,8 +123,8 @@ To install gdi-userportal-ckanext-fairdatapoint:
 There is a setting `ckanext.fairdatapoint.harvest_catalogs`. Default is `false`. If set to `true`,
 CKAN will harvest catalogs as datasets.
 
-The setting can be overridden in the harvester profile, by setting `"harvest_catalogs": "true"` or
-`"harvest_catalogs": "false"` in the harvester configuration JSON.
+The setting can be overridden per harvest source, by setting `"harvest_catalogs": "true"` or
+`"harvest_catalogs": "false"` in the configuration JSON of the harvest source.
 
 ### Request timeout
 
@@ -189,6 +189,8 @@ pip install -e 'git+https://github.com/ckan/ckanext-harvest.git@v1.6.1#egg=ckane
 pip install -e 'git+https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-dcat.git@v2.5.1#egg=ckanext-dcat'
 pip install -r "${PIP_SRC:-$VIRTUAL_ENV/src}/ckanext-dcat/requirements.txt"
 ```
+
+The tests of CI also install `ckanext-fluent` (the latest version, from GitHub, with its `requirements.txt`).
 
 These are the versions that the tests of CI install (`.github/workflows/test.yml`); take them from there if they
 have moved on. The metadata profiles described above need a release of the dcat fork that has them.

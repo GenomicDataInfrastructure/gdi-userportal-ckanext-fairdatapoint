@@ -365,8 +365,9 @@ class CivityHarvester(HarvesterBase):
             )
             return False
 
-        # TODO: a name is generated from the title only when the package is created. Decide whether an
-        # update should keep that name stable as well.
+        # TODO: the name of a package is generated from its title whenever the converter sets none, which it
+        # does not: so a package gets a new name on every update. Decide whether an update should keep the
+        # name it has.
         logger.info(
             "Generating package name from title [{}]".format(package_dict["title"])
         )
