@@ -25,11 +25,44 @@ The harvester runs in three stages. Each of these stages can be modified.
  2. Fetch stage. The fetch stage downloads the actual source data. In this phase, additional data from other sources may be included to better suit the DCAT profile as expected by CKAN;
  3. Import stage. The import stage does the actual import. How the RDF from the FAIR data point is mapped to CKAN packages and resources is determined by so-called application profiles. In case of a FAIR data point which uses custom fields, a profile must be created. A profile can be defined as a Python class in the ckanext.fairdatapoint.profiles.py file. The new profile must be registered in the [ckan.rdf.profiles] section of setup.py. What profile is being used for a particular is determined by the harvester configuration.
 
+### Selecting the metadata profile of a source
+
+A harvest source picks one of the metadata profiles the deployment enables (`GDI_METADATA_PROFILES`; see
+`docs/metadata-profiles.md` in `gdi-userportal-ckan-docker`) in its configuration:
+
 ``
 {
- "profiles": "fairdatapoint_dcat_ap"
+ "metadata_profile": "healthdcat_r8"
 }
 ``
+
+- Absent, `null` or empty: the main profile of the deployment.
+- A profile that is not enabled, or an RDF profile that is not installed, is rejected when the source is saved (the
+  message names the enabled profiles). One that is retired or removed afterwards fails the harvest job with a gather
+  error, with no fallback to the main profile. The same goes for a source configuration that is not a JSON object
+  (a source saved before this was checked) and for a `request_timeout` that is not an integer, which is also rejected
+  when the source is saved. An object that was queued before the profile went away fails with an import error; deletes
+  still run, because they need no profile. A source configuration that is not a JSON object or has a `request_timeout`
+  that is not an integer also fails the object in the fetch stage.
+- The FAIR data point clean-up (tags, labels) runs whichever profile is selected. `gdi_current` already includes it
+  (`fairdatapoint_dcat_ap`); for other profiles `fairdatapoint_additive` is added after the profile's own RDF profiles.
+- When `ckanext-gdi-userportal` is installed, the import stage logs a WARNING for each dataset that does not conform
+  to the source's profile at its access layer, naming the missing properties (for example `Dataset <id> (harvest
+  object <id>) does not conform to metadata profile 'healthdcat_r8' at access layer NON_PUBLIC: keyword`). It is
+  information only: it never blocks or fails an import, and it goes to the CKAN log, not to the harvest report. A line
+  in the log also says when the check could not be made (the action does not report the source's profile, or the
+  import names no dataset). A source with a raw `profile` chain names no profile to check.
+- A value CKAN rejects (for example a `number_of_records` that is not a number) is left out and the dataset is
+  imported without it. Each dropped value is saved as an error of the harvest object, as soon as it is dropped;
+  ckanext-harvest has no warning level, so such a dataset counts as errored in the harvest report. A resource that
+  cannot be created fails the object with that error, whatever it is, and the resources after it are still created.
+- A dataset is linked to the dataset series that the same source imported. A series that this source has not imported
+  yet, or at all, is named in a WARNING in the log, and the link is made on the harvest that finds the series.
+
+The older `profile` key still works as an explicit override. It is a chain of RDF profile names separated by spaces or
+commas (for example `"fairdatapoint_dcat_ap euro_dcat_ap_nl"`), read the way ckanext-dcat reads it, and no profile is
+added to it. Setting both `metadata_profile` and
+`profile` is rejected, and `profile` is checked against the installed RDF profiles when the source is saved.
 
 To run the harvester from the command line:
 
