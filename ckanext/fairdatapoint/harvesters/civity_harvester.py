@@ -215,7 +215,7 @@ class CivityHarvester(HarvesterBase):
                 if record:
                     try:
                         # Save the fetch contents in the HarvestObject
-                        harvest_object.content = record  # TODO move JSON stuff to record provider for Gisweb harvester
+                        harvest_object.content = record
                         harvest_object.save()
                     except Exception as e:
                         self._save_object_error(
@@ -283,7 +283,7 @@ class CivityHarvester(HarvesterBase):
 
         logger.debug("Starting import stage for harvest_object [%s]", harvest_object.id)
 
-        status =self._get_object_extra(harvest_object, "status")
+        status = self._get_object_extra(harvest_object, "status")
 
         if status == "delete":
             # A delete needs no profile: it must not fail because the profile of the source is gone.
