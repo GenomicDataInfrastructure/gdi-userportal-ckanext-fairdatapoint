@@ -21,6 +21,17 @@ from ckanext.fairdatapoint.labels import (
 TEST_DATA_DIRECTORY = Path(Path(__file__).parent.resolve(), "test_data")
 
 
+@pytest.fixture
+def field_lists():
+    """The terms of a dataset from the field lists of this extension: the tests that use it are about what is
+    done with the terms, and count the calls of the mocked actions (the schema is asked through one too)."""
+    with patch("ckanext.fairdatapoint.labels._terms_from_schema", return_value=None), patch(
+        "ckanext.fairdatapoint.labels.resolve_languages", return_value=("en", "nl")
+    ):
+        yield
+
+
+
 @pytest.mark.parametrize(
     ["uri", "resolvable"],
     [
@@ -44,6 +55,7 @@ def test_absolute_uri(uri, resolvable):
     assert _is_absolute_uri(uri) == resolvable
 
 
+@pytest.mark.usefixtures("field_lists")  # else it follows the dataset schema of the deployment it runs in
 def test_terms_in_package_dict():
     reference_package_dict = {
         "access_rights": [
@@ -79,16 +91,30 @@ class TestTermUpdates:
         {"term": "http://example.com/uri3", "term_translation": "koe", "lang_code": "nl"},
     ]
 
+    @patch("ckanext.fairdatapoint.labels.resolve_languages", return_value=("en", "nl"))
     @patch("ckan.plugins.toolkit.get_action")
-    def test_a_term_missing_one_language_is_unresolved(self, get_action):
+    def test_a_term_missing_one_language_is_unresolved(self, get_action, _languages):
         get_action.return_value.return_value = self.KNOWN_DATA
 
         out_list = get_list_unresolved_terms(
             [self.URI_EN_ONLY, self.URI_UNKNOWN, self.URI_COMPLETE]
         )
 
+        # the languages are not read through an action here, so the one action asked for is the one of the terms
+        get_action.assert_called_once_with("term_translation_show")
         get_action.return_value.assert_called_once()
         assert sorted(out_list) == sorted([self.URI_EN_ONLY, self.URI_UNKNOWN])
+
+    @patch("ckanext.fairdatapoint.labels.resolve_languages", return_value=("en", "nl", "de"))
+    @patch("ckan.plugins.toolkit.get_action")
+    def test_a_form_language_of_the_schema_is_resolved_too(self, get_action, _languages):
+        get_action.return_value.return_value = self.KNOWN_DATA
+
+        missing = get_missing_languages([self.URI_COMPLETE])
+
+        assert missing == {self.URI_COMPLETE: {"de"}}
+        asked = get_action.return_value.call_args.args[1]
+        assert sorted(asked["lang_codes"]) == ["de", "en", "nl"]
 
     @patch("ckan.plugins.toolkit.get_action")
     def test_missing_languages_are_reported_per_term(self, get_action):
@@ -107,6 +133,7 @@ class TestTermUpdates:
         assert get_missing_languages([self.URI_EN_ONLY], languages=["en"]) == {}
 
 
+@pytest.mark.usefixtures("field_lists")
 @patch("ckanext.fairdatapoint.labels.get_missing_languages")
 @patch(
     "ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_and_translate_uri"
@@ -296,6 +323,7 @@ class TestCollectValuesForField:
         assert result == ["http://example.com/role1", "http://example.com/role2"]
 
 
+@pytest.mark.usefixtures("field_lists")  # else it follows the dataset schema of the deployment it runs in
 class TestTermsInPackageDictWithResources:
     """Test terms_in_package_dict with resources and access_services"""
 
@@ -472,6 +500,7 @@ class TestTermsInPackageDictWithResources:
         assert set(result) == expected_uris
 
 
+@pytest.mark.usefixtures("field_lists")
 class TestResolveLabelsEdgeCases:
     """Test resolve_labels edge cases"""
 
@@ -490,17 +519,17 @@ class TestResolveLabelsEdgeCases:
         get_missing_languages.return_value = {
             "http://www.wikidata.org/entity/Q29937289": {"en", "nl"}
         }
-        # Translation list with only unsupported language codes (not in RESOLVE_LANGUAGES)
+        # Translation list with only unsupported language codes (not in the languages of the catalogue)
         translation_list = [
             {
                 "term": "http://www.wikidata.org/entity/Q29937289",
                 "term_translation": "Datenkatalog",
-                "lang_code": "de",  # Not in RESOLVE_LANGUAGES ("en", "nl")
+                "lang_code": "de",  # Not one of the languages of the catalogue ("en", "nl")
             },
             {
                 "term": "http://www.wikidata.org/entity/Q29937289",
                 "term_translation": "カタログ",
-                "lang_code": "ja",  # Not in RESOLVE_LANGUAGES
+                "lang_code": "ja",  # Not one of the languages of the catalogue
             },
         ]
 
@@ -514,6 +543,7 @@ class TestResolveLabelsEdgeCases:
         get_action.return_value.assert_not_called()
 
 
+@pytest.mark.usefixtures("field_lists")
 class TestResolveLabelsMissingLanguages:
     """A term that is known in one language still gets its other languages resolved,
     without touching the translations that are already there."""
@@ -566,6 +596,7 @@ class TestResolveLabelsMissingLanguages:
         assert resolve_labels({"creator": [{"country": [self.TERM]}]}) == -1
 
 
+@pytest.mark.usefixtures("field_lists")
 class TestUnavailableLanguagesCache:
     """A language the source does not have is only asked for once per harvest run."""
 
@@ -654,6 +685,38 @@ class TestUnavailableLanguagesCache:
 
         assert run_scope._run_stores["job-1"][labels.UNAVAILABLE_LANGUAGES] == {}
 
+    @patch(
+        "ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_and_translate_uri"
+    )
+    def test_a_term_that_could_not_be_fetched_is_asked_for_again_by_the_next_dataset(self, load):
+        # The host did not answer: that says nothing about the languages of the source
+        load.return_value = []
+        start_run("job-1")
+
+        with patch(
+            "ckanext.fairdatapoint.resolver.resolvable_label_resolver.is_unreachable", return_value=True
+        ):
+            self._resolve(self.TERM, {self.TERM: {"nl"}})
+            self._resolve(self.TERM, {self.TERM: {"nl"}})
+
+        assert load.call_count == 2
+        assert run_scope._run_stores["job-1"][labels.UNAVAILABLE_LANGUAGES] == {}
+
+    @patch(
+        "ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_and_translate_uri"
+    )
+    def test_a_term_the_source_answered_for_without_the_language_is_not_asked_for_again(self, load):
+        load.return_value = []
+        start_run("job-1")
+
+        with patch(
+            "ckanext.fairdatapoint.resolver.resolvable_label_resolver.is_unreachable", return_value=False
+        ):
+            self._resolve(self.TERM, {self.TERM: {"nl"}})
+            self._resolve(self.TERM, {self.TERM: {"nl"}})
+
+        assert load.call_count == 1
+
 
 def test_the_dcat_harvester_hands_over_its_harvest_job():
     from unittest.mock import MagicMock
@@ -668,3 +731,237 @@ def test_the_dcat_harvester_hands_over_its_harvest_job():
     assert (url, errors) == ("http://example.com", [])
     assert run_scope.current_run() == "job-42"
     run_scope._current_run.set(None)
+
+
+class TestTermsFromTheDatasetSchema:
+    """The terms to resolve are the ones the dataset schema marks (ckanext-gdi-userportal answers that), and the
+    field lists of this extension are what a deployment without it uses."""
+
+    PACKAGE = {"theme": ["http://example.com/theme"], "colour": "http://example.com/colour"}
+
+    @staticmethod
+    def _action(answer):
+        return patch("ckanext.fairdatapoint.labels.toolkit.get_action", return_value=lambda context, data: answer)
+
+    def test_the_terms_are_the_ones_the_schema_answers_that_can_be_resolved(self):
+        answer = {"terms": ["http://example.com/colour", "not-a-uri", "http://example.com/theme", 5]}
+
+        with self._action(answer):
+            terms = terms_in_package_dict(dict(self.PACKAGE))
+
+        assert terms == ["http://example.com/colour", "http://example.com/theme"]
+
+    def test_the_action_is_asked_for_the_dataset_without_authorisation_checks(self):
+        asked = []
+
+        def action(context, data):
+            asked.append((context, data))
+            return {"terms": []}
+
+        with patch("ckanext.fairdatapoint.labels.toolkit.get_action", return_value=action) as get_action:
+            assert terms_in_package_dict(self.PACKAGE) == []
+
+        get_action.assert_called_once_with("gdi_terms_to_translate")
+        assert asked == [({"ignore_auth": True}, {"package": self.PACKAGE})]
+
+    def test_a_schema_with_no_terms_is_an_answer_too(self):
+        with self._action({"terms": []}):
+            assert terms_in_package_dict(dict(self.PACKAGE)) == []
+
+    def test_the_answer_is_used_as_it_is_where_it_differs_from_the_field_lists(self):
+        # What the schema marks is what the catalogue shows as a label, so that is what is stored: the
+        # rights of an access service are in the field lists and not marked, an activity type is the reverse
+        package = {
+            "resources": [{"access_services": [{"rights": "http://example.com/rights"}]}],
+            "activity_type": "http://example.com/activity",
+        }
+
+        with self._action({"terms": ["http://example.com/activity"]}):
+            from_the_schema = terms_in_package_dict(dict(package))
+        with patch("ckanext.fairdatapoint.labels._terms_from_schema", return_value=None):
+            from_the_field_lists = terms_in_package_dict(dict(package))
+
+        assert from_the_schema == ["http://example.com/activity"]
+        assert from_the_field_lists == ["http://example.com/rights"]
+
+    def test_an_empty_answer_for_a_dataset_with_terms_is_said_in_the_log(self, caplog):
+        # An action that swallows a read error answers like a schema without marks: no labels, and no other trace
+        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+            assert terms_in_package_dict(dict(self.PACKAGE)) == []
+
+        assert len(caplog.records) == 1
+        message = caplog.records[0].getMessage()
+        assert "marks no term to resolve" in message and "http://example.com/theme" in message
+
+    def test_an_empty_answer_for_a_dataset_without_terms_is_not(self, caplog):
+        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+            assert terms_in_package_dict({"colour": "http://example.com/colour"}) == []
+
+        assert caplog.records == []
+
+    def test_an_answer_with_terms_is_not(self, caplog):
+        with self._action({"terms": ["http://example.com/theme"]}), caplog.at_level("WARNING", logger=labels.log.name):
+            terms_in_package_dict(dict(self.PACKAGE))
+
+        assert caplog.records == []
+
+    @pytest.fixture
+    def no_run(self):
+        """No harvest run known at the start, and none left behind at the end."""
+        run_scope._run_stores.clear()
+        run_scope._current_run.set(None)
+        yield
+        run_scope._run_stores.clear()
+        run_scope._current_run.set(None)
+
+    def test_the_empty_answer_is_said_once_per_harvest_run(self, caplog, no_run):
+        start_run("job-1")
+        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+            terms_in_package_dict(dict(self.PACKAGE))
+            terms_in_package_dict(dict(self.PACKAGE))
+
+        assert len(caplog.records) == 1
+
+    @staticmethod
+    def said(caplog):
+        # Only what labels says: starting a run may log of its own, where the harvest jobs cannot be asked
+        return [record for record in caplog.records if record.name == labels.log.name]
+
+    def test_the_empty_answer_is_said_again_in_the_next_harvest_run(self, caplog, no_run):
+        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+            start_run("job-1")
+            terms_in_package_dict(dict(self.PACKAGE))
+            start_run("job-2")
+            terms_in_package_dict(dict(self.PACKAGE))
+            terms_in_package_dict(dict(self.PACKAGE))
+
+        assert len(self.said(caplog)) == 2
+
+    def test_the_empty_answer_is_said_for_every_dataset_when_no_harvest_run_is_known(self, caplog, no_run):
+        # Nothing keeps count of what was said without a run: the warning is repeated rather than lost
+        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+            terms_in_package_dict(dict(self.PACKAGE))
+            terms_in_package_dict(dict(self.PACKAGE))
+
+        assert len(self.said(caplog)) == 2
+
+    def test_a_run_that_has_said_it_does_not_scan_the_field_lists_again(self, no_run):
+        start_run("job-1")
+        with self._action({"terms": []}):
+            terms_in_package_dict(dict(self.PACKAGE))
+            with patch("ckanext.fairdatapoint.labels._terms_from_field_lists") as scan:
+                terms_in_package_dict(dict(self.PACKAGE))
+
+        scan.assert_not_called()
+
+    @pytest.mark.parametrize("failure", [KeyError("gdi_terms_to_translate"), RuntimeError("no app")])
+    def test_a_deployment_without_the_action_uses_the_field_lists(self, failure):
+        with patch("ckanext.fairdatapoint.labels.toolkit.get_action", side_effect=failure):
+            terms = terms_in_package_dict(dict(self.PACKAGE))
+
+        assert terms == ["http://example.com/theme"]  # theme is in the lists, colour is not
+
+    @pytest.mark.parametrize("answer", [None, "text", [], {}, {"terms": "text"}, {"terms": None}])
+    def test_an_answer_that_is_not_a_list_of_terms_uses_the_field_lists(self, answer):
+        with self._action(answer):
+            terms = terms_in_package_dict(dict(self.PACKAGE))
+
+        assert terms == ["http://example.com/theme"]
+
+    def test_an_action_that_fails_uses_the_field_lists(self):
+        def failing(context, data):
+            raise ValueError("boom")
+
+        with patch("ckanext.fairdatapoint.labels.toolkit.get_action", return_value=failing):
+            terms = terms_in_package_dict(dict(self.PACKAGE))
+
+        assert terms == ["http://example.com/theme"]
+
+
+class TestAFormLanguageThroughResolveLabels:
+    """A form language of the dataset schema is resolved and stored by the whole path, not only asked for."""
+
+    TERM = "http://example.com/term/health"
+    GRAPH = """
+        @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+        <%s> skos:prefLabel "Health"@en, "Gezondheid"@nl, "Gesundheit"@de-DE, "Santé"@fr .
+    """ % TERM
+
+    @staticmethod
+    def actions(known_languages, updated):
+        def term_translation_show(context, data):
+            return [
+                {"term": data_term, "term_translation": "known", "lang_code": language}
+                for data_term in data["terms"]
+                for language in known_languages
+            ]
+
+        def term_translation_update_many(context, data):
+            updated.extend(data["data"])
+            return {"success": "%d updated" % len(data["data"])}
+
+        actions = {
+            "term_translation_show": term_translation_show,
+            "term_translation_update_many": term_translation_update_many,
+        }
+        return patch("ckan.plugins.toolkit.get_action", side_effect=lambda name: actions[name])
+
+    def test_the_label_in_the_form_language_is_stored_and_the_known_ones_are_left_alone(self):
+        updated = []
+        resolver = labels.resolvable_label_resolver()
+        resolver.label_graph = labels_graph(self.GRAPH)
+
+        with patch.object(labels, "resolve_languages", return_value=("en", "nl", "de")), patch.object(
+            labels, "_terms_from_schema", return_value=None
+        ), patch.object(labels, "forget_finished_runs"), patch.object(
+            labels, "resolvable_label_resolver", return_value=resolver
+        ), patch.object(labels.resolvable_label_resolver, "load_graph", create=True), self.actions({"en", "nl"}, updated):
+            result = resolve_labels({"theme": self.TERM})
+
+        # English and Dutch are known and not stored again, French is not a language of the catalogue
+        assert result == 1
+        assert updated == [{"term": self.TERM, "term_translation": "Gesundheit", "lang_code": "de"}]
+
+    def test_a_schema_that_marks_nothing_resolves_nothing_and_asks_nobody(self):
+        def action(context, data):
+            return {"terms": []}
+
+        with patch("ckanext.fairdatapoint.labels.toolkit.get_action", return_value=action), patch.object(
+            labels, "resolve_languages", return_value=("en", "nl")
+        ), patch.object(labels, "forget_finished_runs"), patch.object(
+            labels, "resolvable_label_resolver"
+        ) as resolver, patch("ckanext.fairdatapoint.resolver.requests.get") as get, patch.object(
+            labels, "get_missing_languages", return_value={}
+        ):
+            result = resolve_labels({"theme": self.TERM})
+
+        # nothing to resolve: no resolver is made and no host is asked
+        assert result == -1
+        resolver.assert_not_called()
+        get.assert_not_called()
+
+
+def labels_graph(turtle):
+    from rdflib import Graph
+
+    return Graph().parse(data=turtle, format="turtle")
+
+
+@pytest.mark.usefixtures("field_lists")
+class TestTheLanguagesAreReadOnce:
+    """The languages come from the dataset schema through an action: a dataset reads them once, and every
+    step of its resolution uses that answer, so they cannot disagree and the action is not asked per term."""
+
+    TERMS = ["http://example.com/a", "http://example.com/b", "http://example.com/c"]
+
+    def test_one_read_serves_the_check_of_the_terms_and_the_fetch_of_each_one(self):
+        with patch("ckanext.fairdatapoint.labels.resolve_languages", return_value=("en", "nl", "de")) as read, patch(
+            "ckanext.fairdatapoint.labels.get_missing_languages", return_value={term: {"de"} for term in self.TERMS}
+        ) as missing, patch(
+            "ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_and_translate_uri", return_value=[]
+        ) as load, patch("ckan.plugins.toolkit.get_action"), patch.object(labels, "forget_finished_runs"):
+            resolve_labels({"theme": self.TERMS})
+
+        read.assert_called_once_with()
+        assert missing.call_args.args[1] == ["en", "nl", "de"]
+        assert [call.args[1] for call in load.call_args_list] == [["en", "nl", "de"]] * len(self.TERMS)

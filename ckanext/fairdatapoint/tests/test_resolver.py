@@ -1104,6 +1104,230 @@ class TestWikidataCanonicalization:
         assert by_page_uri == by_entity_uri
 
 
+class TestLanguageTagsOfASource:
+    """A source tags its labels as it likes (`nl-NL`, `EN`); they count as the language they are in."""
+
+    SUBJECT = "http://example.com/term/1"
+    PREFIXES = "@prefix skos: <http://www.w3.org/2004/02/skos/core#> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> ."
+
+    # The languages are handed in: with none, the resolver reads them from the dataset schema of the
+    # deployment the tests run in
+    def labels(self, statements, languages=("en", "nl")):
+        resolver = resolvable_label_resolver()
+        resolver.label_graph = Graph().parse(
+            data="%s <%s> %s ." % (self.PREFIXES, self.SUBJECT, statements), format="turtle"
+        )
+        return resolver.literal_dict_from_graph(self.SUBJECT, languages)
+
+    @pytest.mark.parametrize(
+        ["statements", "expected"],
+        [
+            ('skos:prefLabel "Gezondheid"@nl-NL', {"nl": "Gezondheid"}),
+            ('skos:prefLabel "Gezondheid"@NL', {"nl": "Gezondheid"}),
+            ('skos:prefLabel "Health"@en-GB', {"en": "Health"}),
+            ('skos:prefLabel "Health"@EN', {"en": "Health"}),
+            ('skos:prefLabel "Health"', {"en": "Health"}),
+            ('skos:prefLabel "Santé"@fr-FR', {}),
+        ],
+    )
+    def test_a_tag_counts_as_its_primary_language(self, statements, expected):
+        assert self.labels(statements) == expected
+
+    def test_a_form_language_is_kept_whatever_its_region(self):
+        statements = 'skos:prefLabel "Gesundheit"@de-DE, "Health"@en'
+
+        assert self.labels(statements, languages=("en", "nl", "de")) == {"de": "Gesundheit", "en": "Health"}
+        assert self.labels(statements) == {"en": "Health"}
+
+    @pytest.mark.parametrize(
+        "statements",
+        [
+            'skos:prefLabel "Gezondheid"@nl, "Gezondheid (Nederland)"@nl-NL',
+            'skos:prefLabel "Gezondheid (Nederland)"@nl-NL, "Gezondheid"@nl',
+        ],
+    )
+    def test_the_plain_tag_wins_over_one_with_a_region_whatever_the_order(self, statements):
+        assert self.labels(statements) == {"nl": "Gezondheid"}
+
+    @pytest.mark.parametrize(
+        ["statements", "expected"],
+        [
+            # the same tag twice: the lowest text
+            ('"Zebra"@nl, "Appel"@nl', {"nl": "Appel"}),
+            # two regions: the lowest tag
+            ('"Zuid"@nl-BE, "Noord"@nl-NL', {"nl": "Zuid"}),
+            # the plain tag beats any region, however low the region's tag or text
+            ('"Aaa"@nl-AA, "Zzz"@nl', {"nl": "Zzz"}),
+        ],
+    )
+    def test_labels_that_rank_alike_give_the_same_label_in_whatever_order_the_graph_is_read(self, statements, expected):
+        first, second = [part.strip() for part in statements.split(", ")]
+
+        # a graph does not promise an order: both orders of the statements have to give one answer
+        assert self.labels("skos:prefLabel %s, %s" % (first, second)) == expected
+        assert self.labels("skos:prefLabel %s, %s" % (second, first)) == expected
+
+    def test_a_private_use_tag_is_not_a_language_of_the_catalogue(self):
+        # x-private reduces to "x", which no catalogue offers
+        assert self.labels('skos:prefLabel "Geheim"@x-private, "Health"@en') == {"en": "Health"}
+
+    def test_two_regions_of_a_form_language_are_one_language(self):
+        statements = 'skos:prefLabel "Brasil"@pt-BR, "Portugal"@pt-PT'
+
+        assert self.labels(statements, languages=("en", "nl", "pt")) == {"pt": "Brasil"}
+
+    def test_a_later_predicate_still_overwrites_an_earlier_one(self):
+        # skos:prefLabel is the most authoritative of the three, also when it only has a regional tag
+        statements = 'rdfs:label "label"@nl ; skos:prefLabel "voorkeurslabel"@nl-NL'
+
+        assert self.labels(statements) == {"nl": "voorkeurslabel"}
+
+    def test_the_label_is_stored_in_the_language_not_the_tag(self):
+        resolver = resolvable_label_resolver()
+        resolver.label_graph = Graph().parse(
+            data='%s <%s> skos:prefLabel "Gezondheid"@nl-NL .' % (self.PREFIXES, self.SUBJECT), format="turtle"
+        )
+
+        with patch("ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_graph"):
+            translations = resolver.load_and_translate_uri(self.SUBJECT)
+
+        assert translations == [{"term": self.SUBJECT, "term_translation": "Gezondheid", "lang_code": "nl"}]
+
+    def test_the_languages_handed_in_are_used_without_asking_the_schema(self):
+        resolver = resolvable_label_resolver()
+        resolver.label_graph = Graph().parse(
+            data='%s <%s> skos:prefLabel "Gesundheit"@de-DE .' % (self.PREFIXES, self.SUBJECT), format="turtle"
+        )
+
+        with patch("ckanext.fairdatapoint.resolver.resolve_languages") as read, patch(
+            "ckanext.fairdatapoint.resolver.resolvable_label_resolver.load_graph"
+        ):
+            translations = resolver.load_and_translate_uri(self.SUBJECT, ["en", "de"])
+
+        read.assert_not_called()
+        assert [t["lang_code"] for t in translations] == ["de"]
+
+
+class TestOnlyAMissingLabelIsRemembered:
+    """A host that did not answer says nothing about the label: the job does not give up on the URI for it."""
+
+    URI = "http://example.com/term/1"
+
+    @pytest.fixture(autouse=True)
+    def fresh_state(self, monkeypatch):
+        monkeypatch.setattr(resolver_module, "SKIP_URIS", set())
+        run_scope._run_stores.clear()
+        run_scope._current_run.set(None)
+        yield
+        run_scope._run_stores.clear()
+        run_scope._current_run.set(None)
+
+    @staticmethod
+    def server_error(status):
+        import requests
+
+        response = MagicMock(status_code=status, headers={}, text="")
+        response.raise_for_status.side_effect = requests.HTTPError("%d" % status, response=response)
+        return response
+
+    @staticmethod
+    def failure(name):
+        import requests
+
+        return {
+            "connection": requests.ConnectionError("no route to host"),
+            "timeout": requests.Timeout("timed out"),
+        }[name]
+
+    @pytest.mark.parametrize("name", ["connection", "timeout"])
+    def test_a_host_that_cannot_be_reached_is_not_remembered_by_the_job(self, name):
+        resolver = resolvable_label_resolver()
+
+        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure(name)):
+            resolver.load_graph(self.URI)
+
+        assert self.URI not in resolver_module.SKIP_URIS
+        assert resolver.is_unreachable(self.URI)
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 429, 408])
+    def test_a_server_error_is_not_remembered_by_the_job(self, status):
+        resolver = resolvable_label_resolver()
+
+        with patch("ckanext.fairdatapoint.resolver._get_public", return_value=self.server_error(status)):
+            resolver.load_graph(self.URI)
+
+        assert self.URI not in resolver_module.SKIP_URIS
+        assert resolver.is_unreachable(self.URI)
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 410])
+    def test_a_source_that_has_no_such_document_is_remembered_by_the_job(self, status):
+        resolver = resolvable_label_resolver()
+
+        with patch("ckanext.fairdatapoint.resolver._get_public", return_value=self.server_error(status)):
+            resolver.load_graph(self.URI)
+
+        assert self.URI in resolver_module.SKIP_URIS
+        assert not resolver.is_unreachable(self.URI)
+
+    def test_content_that_is_no_rdf_is_remembered_by_the_job(self):
+        resolver = resolvable_label_resolver()
+        response = MagicMock(status_code=200, headers={}, text="this is not RDF")
+
+        with patch("ckanext.fairdatapoint.resolver._get_public", return_value=response):
+            resolver.load_graph(self.URI)
+
+        assert self.URI in resolver_module.SKIP_URIS
+        assert not resolver.is_unreachable(self.URI)
+
+    def test_the_same_resolver_does_not_ask_an_unreachable_host_twice(self):
+        resolver = resolvable_label_resolver()
+
+        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure("timeout")) as get:
+            resolver.load_graph(self.URI)
+            resolver.load_graph(self.URI)
+
+        assert get.call_count == 1
+
+    def test_the_next_dataset_asks_again(self):
+        # one resolver for each dataset: the failure of the first is not held against the second
+        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure("timeout")) as get:
+            resolvable_label_resolver().load_graph(self.URI)
+            resolvable_label_resolver().load_graph(self.URI)
+
+        assert get.call_count == 2
+
+    def test_a_unreachable_host_is_remembered_in_the_run_store_of_no_job(self):
+        run_scope.start_run("job-1")
+
+        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure("connection")):
+            resolvable_label_resolver().load_graph(self.URI)
+
+        assert self.URI not in run_scope._run_stores["job-1"].get(resolver_module.SKIP_URIS_STORE, set())
+
+    @pytest.mark.parametrize(["status", "remembered"], [(503, False), (404, True)])
+    def test_wikidata_follows_the_same_rule(self, status, remembered):
+        uri = "http://www.wikidata.org/entity/Q1"
+        resolver = resolvable_label_resolver()
+
+        with patch("ckanext.fairdatapoint.resolver.requests.get", return_value=self.server_error(status)):
+            resolver.load_graph(uri)
+
+        assert (uri in resolver_module.SKIP_URIS) is remembered
+        assert resolver.is_unreachable(uri) is not remembered
+
+    @pytest.mark.parametrize(["status", "remembered"], [(503, False), (404, True)])
+    @patch("ckanext.fairdatapoint.resolver.get_bioportal_api_key", return_value="key")
+    def test_bioontology_follows_the_same_rule(self, _key, status, remembered):
+        uri = "http://purl.bioontology.org/ontology/ICD10CM/U07.1"
+        resolver = resolvable_label_resolver()
+
+        with patch("ckanext.fairdatapoint.resolver.requests.get", return_value=MagicMock(status_code=status, text="")):
+            resolver.load_graph(uri)
+
+        assert (uri in resolver_module.SKIP_URIS) is remembered
+        assert resolver.is_unreachable(uri) is not remembered
+
+
 class TestSkipUrisPerHarvestJob:
     """URIs that failed to load are not tried again during one harvest job, and forgotten
     with it."""
