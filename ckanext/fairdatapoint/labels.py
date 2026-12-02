@@ -21,6 +21,8 @@ log = logging.getLogger(__name__)
 # stored at harvest are the ones the catalogue sends out. Without that extension the field lists below are used.
 TERMS_ACTION = "gdi_terms_to_translate"
 
+# Dataset fields whose values can be term URIs to resolve. Used when the dataset schema cannot
+# say which terms it shows as labels (see TERMS_ACTION).
 PACKAGE_REPLACE_FIELDS = [
     "access_rights",
     "applicable_legislation",
@@ -147,8 +149,8 @@ def resolve_labels(package_dict: dict) -> int | None:
     Returns
     -------
     int | None
-        Number of successfully resolved labels, -1 if none needed to be resolved, None if CKAN reported an
-        error while storing them
+        Number of translations stored, 0 if none were stored, -1 if no term was
+        missing a language. None if CKAN reports an error while storing them.
 
     """
     translation_list = []
@@ -186,8 +188,7 @@ def resolve_labels(package_dict: dict) -> int | None:
     if not filtered_translation_list:
         return 0
 
-    # term_translation_update is a privileged function
-    # Thank god CKAN is like Hollywood OS and we can just override
+    # ignore_auth is set because the harvest runs without a user context.
     updated_labels = toolkit.get_action("term_translation_update_many")(
         {"ignore_auth": True, "defer_commit": True},
         {"data": filtered_translation_list},
@@ -278,7 +279,7 @@ def _is_absolute_uri(uri: str) -> bool:
     Returns
     -------
     bool
-        True if resolvale URI, False if not
+        True if resolvable URI, False if not
     """
     try:
         # If URI cannot be parsed we can safely assume it's invalid
