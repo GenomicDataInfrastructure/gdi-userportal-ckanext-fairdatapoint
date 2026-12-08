@@ -244,3 +244,138 @@ class TestADatasetKeepsItsName:
 
         (name,) = self.stored_names(harvester, harvest_object, package)
         assert name.startswith("t") and name != "something-else"
+
+
+@pytest.mark.ckan_config("ckan.plugins", "harvest scheming_datasets")
+@pytest.mark.usefixtures("with_plugins", "harvest_db")
+class TestASourceWhoseHistoryWasClearedAdoptsItsDatasets:
+    """
+    `clear-history` without `-k` deletes every harvest object of a source and keeps its datasets: the next harvest
+    takes each record for new. It must update the dataset it already has, as the DCAT RDF harvester does, and
+    must not take over what another source or organization owns.
+    """
+
+    # The guid extra of a dataset is the last value of its identifier, not the whole identifier
+    GUID_VALUE = "https://fdp.example.org/dataset/shared"
+
+    @staticmethod
+    def organization(name):
+        group = model.Group(name=name, type="organization", is_organization=True)
+        model.Session.add(group)
+        model.Session.commit()
+        return group
+
+    @staticmethod
+    def source_in(organization, name):
+        source = _source(name)
+        # The harvest source is a package of its own, which has the organization
+        model.Session.add(
+            model.Package(
+                id=source.id, name=f"source-{name}", type="harvest", owner_org=organization.id, url=source.url
+            )
+        )
+        model.Session.commit()
+        return source
+
+    @staticmethod
+    def new_object(source, guid=DATASET):
+        harvest_object = _current_object(source, guid, status="new")
+        harvest_object.current = False
+        harvest_object.content = "<rdf/>"
+        harvest_object.save()
+        return harvest_object
+
+    @staticmethod
+    def import_(harvester, harvest_object):
+        calls = []
+
+        def store(self, package_dict, create_or_update, context, harvest_object, *args):
+            calls.append((create_or_update, package_dict["id"], package_dict["name"]))
+            return package_dict["id"]
+
+        harvester.name = None
+        with patch(f"{MODULE}.start_run"), patch.object(_Harvester, "_create_or_update_package", store):
+            assert harvester.import_stage(harvest_object) is True
+        return calls
+
+    def package(self, name, organization, guid=GUID_VALUE):
+        package = model.Package(name=name, type="dataset", state="active", owner_org=organization.id)
+        model.Session.add(package)
+        package.extras["guid"] = guid
+        model.Session.commit()
+        return package
+
+    def test_a_dataset_without_any_harvest_object_is_updated_not_copied(self, harvester):
+        organization = self.organization("org-a")
+        source = self.source_in(organization, "a")
+        package = self.package("kept-name", organization)
+
+        calls = self.import_(harvester, self.new_object(source))
+
+        assert calls == [("update", package.id, "kept-name")]
+
+    def test_the_object_points_at_the_adopted_dataset_afterwards(self, harvester):
+        organization = self.organization("org-a")
+        source = self.source_in(organization, "a")
+        package = self.package("kept-name", organization)
+        harvest_object = self.new_object(source)
+
+        self.import_(harvester, harvest_object)
+
+        model.Session.expire_all()
+        refreshed = model.Session.get(_harvest().HarvestObject, harvest_object.id)
+        assert refreshed.package_id == package.id and refreshed.current is True
+
+    def test_a_record_the_source_never_had_is_created(self, harvester):
+        organization = self.organization("org-a")
+        source = self.source_in(organization, "a")
+        self.package("another-record", organization, guid="https://fdp.example.org/dataset/other")
+
+        calls = self.import_(harvester, self.new_object(source))
+
+        assert [call[0] for call in calls] == ["create"]
+
+    def test_a_dataset_an_active_source_imported_is_not_taken_over(self, harvester):
+        organization = self.organization("org-a")
+        source_a, source_b = self.source_in(organization, "a"), self.source_in(organization, "b")
+        package_b = self.package("owned-by-b", organization)
+        _current_object(source_b, DATASET, package_b)
+
+        calls = self.import_(harvester, self.new_object(source_a))
+
+        assert [call[0] for call in calls] == ["create"]
+
+    def test_a_dataset_of_a_deleted_source_is_taken_over(self, harvester):
+        organization = self.organization("org-a")
+        source_a, source_b = self.source_in(organization, "a"), self.source_in(organization, "b")
+        package_b = self.package("was-b", organization)
+        _current_object(source_b, DATASET, package_b)
+        source_b.active = False
+        source_b.save()
+
+        calls = self.import_(harvester, self.new_object(source_a))
+
+        assert calls == [("update", package_b.id, "was-b")]
+
+    def test_a_dataset_of_another_organization_is_not_taken_over(self, harvester):
+        organization, other = self.organization("org-a"), self.organization("org-b")
+        source = self.source_in(organization, "a")
+        self.package("theirs", other)
+
+        calls = self.import_(harvester, self.new_object(source))
+
+        assert [call[0] for call in calls] == ["create"]
+
+    def test_a_series_is_adopted_by_a_series_only(self, harvester):
+        organization = self.organization("org-a")
+        source = self.source_in(organization, "a")
+        dataset = self.package("a-dataset", organization)  # the same value in the guid extra, but a dataset
+        series = model.Package(name="a-series", type="dataset_series", state="active", owner_org=organization.id)
+        model.Session.add(series)
+        series.extras["guid"] = self.GUID_VALUE
+        model.Session.commit()
+
+        calls = self.import_(harvester, self.new_object(source, guid="dataseries=" + self.GUID_VALUE))
+
+        assert calls == [("update", series.id, "a-series")]
+        assert dataset.id != series.id

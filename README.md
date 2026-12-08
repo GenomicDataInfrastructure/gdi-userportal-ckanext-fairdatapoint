@@ -73,10 +73,17 @@ parsed with `fairdatapoint_dcat_ap` **and** `euro_dcat_ap_nl`. Re-harvest and co
 
 ### Clearing the harvest history
 
-Clear the history of a source with `-k`: `ckan harvester source clear-history -k 1 <SOURCE_ID_OR_NAME>`. The option
-takes a value, and any value turns it on (even `false`); leave `-k` out to turn it off. Without it every harvest
-object is deleted, the next harvest takes each record for new, and each dataset is created a second time next to the
-old one.
+`ckan harvester source clear-history <SOURCE_ID_OR_NAME>` deletes every harvest object of a source and keeps its
+datasets. The next harvest takes each record for new. Such a record is **adopted**, as the DCAT RDF harvester of
+ckanext-dcat does: an existing dataset that has the record in its `guid` extra, is in the organization of the source
+and was imported by no active source is updated, with its name kept, instead of being created a second time. A
+dataset of another organization, or one that an active source imported (two sources can publish the same record), is
+never taken over; a dataset that nobody imported and that has the guid in the organization of the source (made by
+hand) cannot be told from the first case and is adopted.
+
+Datasets that were duplicated before this was in place stay duplicated. A query that lists them is in the upgrade
+notes of the docker stack. Clearing with `-k` (`-k 1`: the option takes a value, and any value turns it on, even
+`false`) keeps the current objects and avoids the question altogether.
 
 To run the harvester from the command line:
 

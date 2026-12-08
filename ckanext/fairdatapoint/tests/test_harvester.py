@@ -56,6 +56,8 @@ def dummy_harvester():
     harvester._save_object_error = MagicMock()
     harvester._create_or_update_package = MagicMock(return_value="pkg-123")
     harvester._create_resources = MagicMock(return_value=True)
+    # The database is not asked for a package to adopt (see test_harvest_source_scope.py)
+    harvester._find_package_to_adopt = MagicMock(return_value=None)
     return harvester
 
 @pytest.fixture

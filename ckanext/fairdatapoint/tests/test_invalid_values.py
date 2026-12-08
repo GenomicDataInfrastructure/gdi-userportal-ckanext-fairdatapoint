@@ -97,7 +97,7 @@ def _import(harvester, harvest_object, actions):
     """Run import_stage with the CKAN actions given by name, and no database."""
     with patch(f"{MODULE}.model") as model, patch(f"{MODULE}.start_run"), patch(
         f"{MODULE}.toolkit.get_action", side_effect=lambda name: actions[name]
-    ):
+    ), patch.object(CivityHarvester, "_find_package_to_adopt", return_value=None):
         model.Package.get.return_value = SimpleNamespace(owner_org="org", name="stored-name")
         return harvester.import_stage(harvest_object)
 
