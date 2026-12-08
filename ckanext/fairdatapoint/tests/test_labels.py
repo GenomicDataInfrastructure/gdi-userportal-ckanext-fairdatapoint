@@ -784,75 +784,21 @@ class TestTermsFromTheDatasetSchema:
         assert from_the_schema == ["http://example.com/activity"]
         assert from_the_field_lists == ["http://example.com/rights"]
 
-    def test_an_empty_answer_for_a_dataset_with_terms_is_said_in_the_log(self, caplog):
-        # An action that swallows a read error answers like a schema without marks: no labels, and no other trace
-        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
+    def test_an_empty_answer_is_final_and_does_not_fall_back_to_the_field_lists(self, caplog):
+        # The field lists are only for a schema that cannot be asked, not for one that marks nothing
+        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name), patch(
+            "ckanext.fairdatapoint.labels._terms_from_field_lists"
+        ) as field_lists:
             assert terms_in_package_dict(dict(self.PACKAGE)) == []
 
-        assert len(caplog.records) == 1
-        message = caplog.records[0].getMessage()
-        assert "marks no term to resolve" in message and "http://example.com/theme" in message
-
-    def test_an_empty_answer_for_a_dataset_without_terms_is_not(self, caplog):
-        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
-            assert terms_in_package_dict({"colour": "http://example.com/colour"}) == []
-
+        field_lists.assert_not_called()
         assert caplog.records == []
 
-    def test_an_answer_with_terms_is_not(self, caplog):
+    def test_an_answer_with_terms_logs_nothing(self, caplog):
         with self._action({"terms": ["http://example.com/theme"]}), caplog.at_level("WARNING", logger=labels.log.name):
             terms_in_package_dict(dict(self.PACKAGE))
 
         assert caplog.records == []
-
-    @pytest.fixture
-    def no_run(self):
-        """No harvest run known at the start, and none left behind at the end."""
-        run_scope._run_stores.clear()
-        run_scope._current_run.set(None)
-        yield
-        run_scope._run_stores.clear()
-        run_scope._current_run.set(None)
-
-    def test_the_empty_answer_is_said_once_per_harvest_run(self, caplog, no_run):
-        start_run("job-1")
-        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
-            terms_in_package_dict(dict(self.PACKAGE))
-            terms_in_package_dict(dict(self.PACKAGE))
-
-        assert len(caplog.records) == 1
-
-    @staticmethod
-    def said(caplog):
-        # Only what labels says: starting a run may log of its own, where the harvest jobs cannot be asked
-        return [record for record in caplog.records if record.name == labels.log.name]
-
-    def test_the_empty_answer_is_said_again_in_the_next_harvest_run(self, caplog, no_run):
-        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
-            start_run("job-1")
-            terms_in_package_dict(dict(self.PACKAGE))
-            start_run("job-2")
-            terms_in_package_dict(dict(self.PACKAGE))
-            terms_in_package_dict(dict(self.PACKAGE))
-
-        assert len(self.said(caplog)) == 2
-
-    def test_the_empty_answer_is_said_for_every_dataset_when_no_harvest_run_is_known(self, caplog, no_run):
-        # Nothing keeps count of what was said without a run: the warning is repeated rather than lost
-        with self._action({"terms": []}), caplog.at_level("WARNING", logger=labels.log.name):
-            terms_in_package_dict(dict(self.PACKAGE))
-            terms_in_package_dict(dict(self.PACKAGE))
-
-        assert len(self.said(caplog)) == 2
-
-    def test_a_run_that_has_said_it_does_not_scan_the_field_lists_again(self, no_run):
-        start_run("job-1")
-        with self._action({"terms": []}):
-            terms_in_package_dict(dict(self.PACKAGE))
-            with patch("ckanext.fairdatapoint.labels._terms_from_field_lists") as scan:
-                terms_in_package_dict(dict(self.PACKAGE))
-
-        scan.assert_not_called()
 
     @pytest.mark.parametrize("failure", [KeyError("gdi_terms_to_translate"), RuntimeError("no app")])
     def test_a_deployment_without_the_action_uses_the_field_lists(self, failure):

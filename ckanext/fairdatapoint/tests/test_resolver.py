@@ -1288,21 +1288,76 @@ class TestOnlyAMissingLabelIsRemembered:
 
         assert get.call_count == 1
 
-    def test_the_next_dataset_asks_again(self):
-        # one resolver for each dataset: the failure of the first is not held against the second
+    def test_without_a_harvest_job_the_next_dataset_asks_again(self):
+        # one resolver for each dataset, and nothing that outlives it: a blip must not last until the consumer
+        # is restarted, as it would in the set of the process
         with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure("timeout")) as get:
             resolvable_label_resolver().load_graph(self.URI)
             resolvable_label_resolver().load_graph(self.URI)
 
         assert get.call_count == 2
+        assert self.URI not in resolver_module.SKIP_URIS
 
-    def test_a_unreachable_host_is_remembered_in_the_run_store_of_no_job(self):
+    @pytest.mark.parametrize("name", ["connection", "timeout"])
+    def test_an_unreachable_host_is_remembered_by_the_job_apart_from_the_missing_labels(self, name):
         run_scope.start_run("job-1")
 
-        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure("connection")):
+        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure(name)):
             resolvable_label_resolver().load_graph(self.URI)
 
-        assert self.URI not in run_scope._run_stores["job-1"].get(resolver_module.SKIP_URIS_STORE, set())
+        store = run_scope._run_stores["job-1"]
+        assert store[resolver_module.UNREACHABLE_URIS_STORE] == {self.URI}
+        assert self.URI not in store.get(resolver_module.SKIP_URIS_STORE, set())
+
+    def test_two_datasets_of_one_job_make_one_request_to_a_host_that_times_out(self):
+        # One resolver for each dataset, as `resolve_labels` makes them: a host that hangs costs the job one
+        # timeout, not one for every dataset
+        run_scope.start_run("job-1")
+
+        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure("timeout")) as get:
+            first = resolvable_label_resolver()
+            first.load_graph(self.URI)
+            second = resolvable_label_resolver()
+            second.load_graph(self.URI)
+
+        assert get.call_count == 1
+        # still not a missing label: a later job asks again, and the caller can tell the two apart
+        assert second.is_unreachable(self.URI)
+        assert self.URI not in resolver_module._skip_uris()
+
+    def test_the_next_job_asks_an_unreachable_host_again(self):
+        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure("timeout")) as get:
+            run_scope.start_run("job-1")
+            resolvable_label_resolver().load_graph(self.URI)
+            run_scope.start_run("job-2")
+            resolvable_label_resolver().load_graph(self.URI)
+
+        assert get.call_count == 2
+
+    def test_a_request_gives_up_on_a_host_soon(self):
+        # A label is best effort: 100 seconds of waiting per term is the harvest of a catalogue that never ends
+        connect, read = resolver_module.REQUEST_TIMEOUT
+
+        with patch("ckanext.fairdatapoint.resolver._check_public_destination"), patch(
+            "ckanext.fairdatapoint.resolver.requests.get", return_value=MagicMock(status_code=200, headers={})
+        ) as get:
+            resolver_module._get_public(self.URI, {})
+
+        assert get.call_args.kwargs["timeout"] == resolver_module.REQUEST_TIMEOUT
+        assert connect <= 10 and read <= 30
+
+    def test_a_loader_says_whether_a_failure_is_transient(self):
+        resolver = resolvable_label_resolver()
+
+        with patch("ckanext.fairdatapoint.resolver._get_public", side_effect=self.failure("timeout")):
+            timed_out = resolver._load_generic_graph(self.URI)
+        with patch("ckanext.fairdatapoint.resolver._get_public", return_value=self.server_error(404)):
+            missing = resolver._load_generic_graph(self.URI)
+
+        assert timed_out is resolver_module.TRANSIENT
+        assert missing is False
+        # falsy like a failed load, for a caller that only asks whether the graph was loaded
+        assert not timed_out
 
     @pytest.mark.parametrize(["status", "remembered"], [(503, False), (404, True)])
     def test_wikidata_follows_the_same_rule(self, status, remembered):

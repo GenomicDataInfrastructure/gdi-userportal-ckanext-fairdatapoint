@@ -159,9 +159,10 @@ Which values of a dataset are looked up is decided by the dataset schema, throug
 label, so every label it sends out is stored. A deployment without that extension uses the field lists in
 `labels.py`. The answer of the action is final when it is a list: a dataset schema that marks no field to translate
 (an empty list) means that no label is resolved. When the action is not installed, raises (a WARNING says so) or does not
-answer with a list of terms, the field lists are used. When the schema marks nothing that can be resolved for a dataset
-that has values in the fields of the lists, the log says so once per harvest run, or for every dataset when no harvest
-job is known (a WARNING, "marks no term to resolve"). That is also what an action that swallows a read error looks like.
+answer with a list of terms, the field lists are used. Those lists are a fallback for deployments whose
+ckanext-gdi-userportal does not have the action yet: they are frozen, and go once the action is in a release of it.
+The action raises when the dataset schema cannot be read, so a schema that is unavailable is never taken for one that
+marks nothing.
 
 The labels are stored in English, Dutch and every other language the dataset schema offers in its form
 (`form_languages`); no setting of this extension is needed for that. When the schema action fails, English and Dutch

@@ -82,8 +82,6 @@ ACCESS_SERVICES_REPLACE_FIELDS = [
 # occurs in, so without this a source that has no (say) Dutch label would be asked for it over
 # and over. The cache lives for one harvest job only, see `run_scope`.
 UNAVAILABLE_LANGUAGES = "unavailable_languages"
-# Whether this run has said already that the dataset schema marks no terms (see `terms_in_package_dict`).
-SCHEMA_WITHOUT_TERMS_WARNED = "schema_without_terms_warned"
 
 
 def _without_unavailable_languages(
@@ -361,47 +359,16 @@ def _terms_from_schema(package_dict: dict) -> list[str] | None:
 def terms_in_package_dict(package_dict: dict) -> list[str]:
     """Extracts list of all terms (including nested) from the dict that could theoretically be resolved as URIs
 
-    The terms are the values of the fields the dataset schema shows as a label (ckanext-gdi-userportal); a
-    deployment without it uses the field lists of this module.
+    The terms are the values of the fields the dataset schema shows as a label (ckanext-gdi-userportal). That
+    answer is final, also when it is empty: a schema that marks nothing means that no label is resolved. Only
+    when the schema cannot be asked (the action is not there, raises, or answers with no list) the frozen field
+    lists of this module are used.
     """
     schema_terms = _terms_from_schema(package_dict)
     if schema_terms is not None:
-        terms = [term for term in schema_terms if _is_absolute_uri(term)]
-        if not terms:
-            _warn_when_the_schema_marks_nothing(package_dict)
-        return terms
+        return [term for term in schema_terms if _is_absolute_uri(term)]
 
     return _terms_from_field_lists(package_dict)
-
-
-def _warn_when_the_schema_marks_nothing(package_dict: dict) -> None:
-    """Say that the schema answered with no term to resolve for a dataset that has some in the field lists.
-
-    Once per harvest run, and for every dataset when no run is known (nothing keeps count then).
-
-    An answer without terms is final: a schema without `translate` marks means no labels are resolved. It is
-    also what an action that swallows a read error answers, which cannot be told from a schema without marks,
-    and then the labels would be lost without a trace. (An action that raises, or answers with something that is
-    not a list, falls back to the field lists instead, see `_terms_from_schema`.)
-    """
-    # The flag first: the scan of the field lists is the work, and a run that has said it needs no more of it
-    warned = run_store(SCHEMA_WITHOUT_TERMS_WARNED, set)
-    if warned and True in warned:
-        return
-
-    unresolved = _terms_from_field_lists(package_dict)
-    if not unresolved:
-        return
-
-    if warned is not None:
-        warned.add(True)
-    log.warning(
-        "The dataset schema marks no term to resolve, but the dataset has %d term(s) in fields that this "
-        "extension resolved before (for example %s): no labels are stored for them. Check the 'translate' "
-        "marks of the schema, and that it can be read",
-        len(unresolved),
-        unresolved[0],
-    )
 
 
 def _terms_from_field_lists(package_dict: dict) -> list[str]:
