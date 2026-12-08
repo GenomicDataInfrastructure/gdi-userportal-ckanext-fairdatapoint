@@ -244,3 +244,60 @@ class TestADatasetKeepsItsName:
 
         (name,) = self.stored_names(harvester, harvest_object, package)
         assert name.startswith("t") and name != "something-else"
+
+
+@pytest.mark.ckan_config(
+    "ckan.plugins", "harvest dcat dcat_rdf_harvester fairdatapointharvester scheming_datasets"
+)
+@pytest.mark.usefixtures("with_plugins", "harvest_db")
+class TestADcatRdfSourceWithTheFairDataPointProfile:
+    """
+    The FDP profile resolves labels while ckanext-dcat parses a `dcat_rdf` source, in its gather stage. Only the
+    `before_download` hook of the FDP plugin tells it which harvest job that is: without it the label caches of
+    the job are not scoped to it, and what a failed URI cost is remembered for the whole process.
+    """
+
+    def test_the_labels_of_the_gather_stage_are_resolved_within_the_harvest_job(self):
+        from ckanext.dcat.harvesters.rdf import DCATRDFHarvester
+
+        from ckanext.fairdatapoint import profiles
+        from ckanext.fairdatapoint.run_scope import current_run, start_run
+
+        record = (
+            "@prefix dcat: <http://www.w3.org/ns/dcat#> . @prefix dct: <http://purl.org/dc/terms/> .\n"
+            "<https://fdp.example.org/dataset/1> a dcat:Dataset ; dct:title \"A dataset\" .\n"
+        )
+        context = {"user": toolkit.get_action("get_site_user")({"ignore_auth": True}, {})["name"], "ignore_auth": True}
+        organization = toolkit.get_action("organization_create")(dict(context), {"name": "fdp-org"})
+        created = toolkit.get_action("harvest_source_create")(
+            dict(context),
+            {
+                "name": "fdp-dcat-source",
+                "title": "A dcat_rdf source",
+                "url": "https://fdp.example.org/dcat",
+                "source_type": "dcat_rdf",
+                "owner_org": organization["id"],
+                "frequency": "MANUAL",
+                "config": '{"profile": "fairdatapoint_dcat_ap", "rdf_format": "text/turtle"}',
+            },
+        )
+        source = model.Session.get(_harvest().HarvestSource, created["id"])
+        job = _job(source)
+        start_run(None)
+        seen = []
+
+        def resolve_labels(package_dict):
+            seen.append(current_run())
+
+        try:
+            with patch.object(profiles, "resolve_labels", resolve_labels), patch.object(
+                DCATRDFHarvester, "_get_content_and_type", return_value=(record, "text/turtle")
+            ):
+                guids = DCATRDFHarvester().gather_stage(job)
+        finally:
+            start_run(None)
+
+        gather_errors = [error.message for error in _harvest().HarvestGatherError.filter(harvest_job_id=job.id)]
+        # the dataset was parsed, which is when the labels are resolved
+        assert guids, gather_errors
+        assert seen and set(seen) == {job.id}
