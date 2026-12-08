@@ -5,14 +5,19 @@
 import json
 import logging
 
-from ckan import model
 from ckan.plugins import toolkit
 
 from ckanext.dcat.metadata_profiles import (
+    ORIGIN_RDF_PROFILE,
     MetadataProfileError,
+    enabled_profiles,
     installed_rdf_profiles,
 )
-from ckanext.fairdatapoint.harvesters.civity_harvester import CivityHarvester
+from ckanext.fairdatapoint.harvesters.civity_harvester import (
+    DROP_INVALID_VALUES,
+    CivityHarvester,
+    HarvestSourceConfigError,
+)
 from ckanext.fairdatapoint.harvesters.config import (
     get_harvester_int_setting,
     get_harvester_setting,
@@ -23,7 +28,6 @@ from ckanext.fairdatapoint.harvesters.domain.fair_data_point import (
 from ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_provider import (
     FairDataPointRecordProvider,
 )
-from ckanext.fairdatapoint.harvesters.domain.identifier import Identifier
 from ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_to_package_converter import (
     FairDataPointRecordToPackageConverter,
 )
@@ -33,8 +37,8 @@ PROFILE = "profile"
 HARVEST_CATALOG = "harvest_catalogs"
 REQUEST_TIMEOUT = "request_timeout"
 DEFAULT_REQUEST_TIMEOUT = FDP_REQUEST_TIMEOUT
-# Registered by ckanext-gdi-userportal; called by name so that this extension needs no import of it.
-CONFORMANCE_ACTION = "gdi_metadata_profile_conformance"
+# The metadata profile every deployment has; a raw `profile` chain is the same thing as it, less one RDF profile.
+GDI_CURRENT = "gdi_current"
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +51,7 @@ class FairDataPointCivityHarvester(CivityHarvester):
         """
         The request timeout of the source, else of the deployment.
 
-        A value that is not an integer raises MetadataProfileError, like the rest of a configuration the stages
+        A value that is not an integer raises HarvestSourceConfigError, like the rest of a configuration the stages
         cannot use: every stage reports that, where the ValueError of ``asint`` would escape it and make
         ckanext-harvest redeliver the message (fetch) or stop its gather consumer (gather).
         """
@@ -56,7 +60,7 @@ class FairDataPointCivityHarvester(CivityHarvester):
                 harvest_config_dict, REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT
             )
         except (TypeError, ValueError):
-            raise MetadataProfileError(
+            raise HarvestSourceConfigError(
                 "The request timeout ('{0}' of the harvest source, else ckanext.fairdatapoint.{0}) "
                 "must be an integer".format(REQUEST_TIMEOUT)
             )
@@ -89,6 +93,8 @@ class FairDataPointCivityHarvester(CivityHarvester):
         # The profile and the request timeout are validated here; the other keys keep being read leniently.
         resolve_fdp_profile(config_dict, toolkit.config, installed_rdf_profiles())
         self._request_timeout(config_dict)
+        if DROP_INVALID_VALUES in config_dict and not isinstance(config_dict[DROP_INVALID_VALUES], bool):
+            raise ValueError("'{0}' must be true or false".format(DROP_INVALID_VALUES))
 
         return config
 
@@ -102,7 +108,7 @@ class FairDataPointCivityHarvester(CivityHarvester):
             # The record provider is set up from the same configuration in the gather stage proper, which
             # raises for a timeout that is not an integer: check it here, where the error is reported.
             self._request_timeout(config_dict)
-        except MetadataProfileError as error:
+        except (HarvestSourceConfigError, MetadataProfileError) as error:
             # No fallback to the main profile: it would change the shape of the data unnoticed. Fail
             # the job through a gather error: raising would stop ckanext-harvest's gather consumer.
             self._save_gather_error(
@@ -117,8 +123,31 @@ class FairDataPointCivityHarvester(CivityHarvester):
             source.id,
             resolved.describe(),
         )
+        self._warn_when_outside_the_metadata_profiles(source, resolved)
 
         return super().gather_stage(harvest_job)
+
+    @staticmethod
+    def _warn_when_outside_the_metadata_profiles(source, resolved):
+        """
+        Say in the log that a source with a raw ``profile`` chain is not covered by the metadata profiles.
+
+        It is parsed with exactly the RDF profiles it lists, and the clean-up of ``fairdatapoint_additive``
+        is not added. That is as intended, and only worth a line where the deployment has enabled a
+        metadata profile besides gdi_current: for gdi_current alone the chain is the same.
+        """
+        if resolved.origin != ORIGIN_RDF_PROFILE:
+            return
+        others = [name for name in enabled_profiles(toolkit.config) if name != GDI_CURRENT]
+        if others:
+            log.warning(
+                "Harvest source %s uses the 'profile' key (%s), so it is parsed with exactly those RDF profiles "
+                "and not with a metadata profile of this deployment (%s). Select one with 'metadata_profile' "
+                "instead. For gdi_current that also adds euro_dcat_ap_nl to the chain.",
+                source.id,
+                ", ".join(resolved.rdf_profiles),
+                ", ".join(enabled_profiles(toolkit.config)),
+            )
 
     def setup_record_to_package_converter(self, harvest_url, harvest_config_dict):
         # The chain as ckanext-dcat resolved it, also for a raw `profile` of the source: that is split on
@@ -126,80 +155,6 @@ class FairDataPointCivityHarvester(CivityHarvester):
         resolved = self._resolve_profile(harvest_config_dict)
 
         self.record_to_package_converter = FairDataPointRecordToPackageConverter(resolved.rdf_profiles)
-
-    def import_stage(self, harvest_object):
-        outcome = super().import_stage(harvest_object)
-        if outcome is True:
-            self._warn_when_not_conformant(harvest_object)
-        return outcome
-
-    def _warn_when_not_conformant(self, harvest_object):
-        """
-        Say in the harvest log which metadata profile the dataset just stored falls short of.
-
-        The profile is the one the source selected (or the deployment's main one), and the
-        answer is computed by the ``gdi_userportal`` extension when that is installed. It is
-        information only: it never blocks the import and never fails it.
-        """
-        try:
-            if (
-                self._get_object_extra(harvest_object, "status") == "delete"
-                or Identifier(harvest_object.guid).get_id_type() != "dataset"
-            ):
-                return
-            if not harvest_object.package_id:
-                log.warning(
-                    "The conformance of harvest object %s was not checked: it names no dataset",
-                    harvest_object.id,
-                )
-                return
-            profile = self._resolve_profile(self._get_harvest_config(harvest_object.source.config)).name
-            if not profile:  # a raw RDF chain names no profile to hold the dataset to
-                return
-            try:
-                action = toolkit.get_action(CONFORMANCE_ACTION)
-            except KeyError:  # the extension that computes conformance is not installed
-                log.debug("No action %s: the conformance of the datasets is not reported", CONFORMANCE_ACTION)
-                return
-            result = action(
-                {"ignore_auth": True, "user": self._get_user_name()}, {"id": harvest_object.package_id}
-            )
-            profiles = result.get("profiles") or {}
-            if profile not in profiles:
-                # Not "conformant": the action does not know the profile the source asks for
-                log.warning(
-                    "The conformance of dataset %s (harvest object %s) was not checked: %s does not"
-                    " report metadata profile '%s'",
-                    harvest_object.package_id,
-                    harvest_object.id,
-                    CONFORMANCE_ACTION,
-                    profile,
-                )
-                return
-            outcome = profiles[profile]
-            if not outcome["conformant"]:
-                shortfall = ", ".join(item["property"] for item in outcome["missing"]) or outcome.get("reason")
-                log.warning(
-                    "Dataset %s (harvest object %s) does not conform to metadata profile '%s'"
-                    " at access layer %s: %s",
-                    harvest_object.package_id,
-                    harvest_object.id,
-                    profile,
-                    result.get("access_layer") or "unknown",
-                    shortfall,
-                )
-        except Exception as error:  # the dataset is already stored; this is only a notice
-            # The import committed already. A failed query must not leave the shared session
-            # needing a rollback, because the harvester updates its harvest object next.
-            try:
-                model.Session.rollback()
-            except Exception as rollback_error:  # the database itself is the problem: still only a notice
-                log.warning("Rolling back after the conformance check failed too: %s", rollback_error)
-            log.warning(
-                "Could not compute the conformance of the dataset of harvest object %s: %s",
-                harvest_object.id,
-                error,
-            )
 
     @staticmethod
     def _resolve_profile(harvest_config_dict, installed=None):

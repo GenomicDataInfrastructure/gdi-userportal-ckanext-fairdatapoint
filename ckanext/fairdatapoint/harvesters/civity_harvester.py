@@ -49,6 +49,20 @@ class CivityHarvesterException(Exception):
     pass
 
 
+class HarvestSourceConfigError(ValueError):
+    """The configuration of a harvest source cannot be used (not JSON, not an object, a bad timeout)."""
+
+
+# Source config key: import a new dataset without the values CKAN rejects, and report each one. Off by default: a
+# dataset with a value that does not validate is then rejected, and what is stored stays as it was.
+DROP_INVALID_VALUES = "drop_invalid_values"
+
+
+def drops_invalid_values(harvest_config_dict):
+    """Whether the source asked for its new datasets to be imported without the values CKAN rejects."""
+    return isinstance(harvest_config_dict, dict) and harvest_config_dict.get(DROP_INVALID_VALUES) is True
+
+
 class CivityHarvester(HarvesterBase):
     """
     A Harvester base class for multiple harvesters. This class contains the harvester bookkeeping and delegates
@@ -195,7 +209,7 @@ class CivityHarvester(HarvesterBase):
                 harvest_object.source.url,
                 self._get_harvest_config(harvest_object.source.config),
             )
-        except MetadataProfileError as error:
+        except (HarvestSourceConfigError, MetadataProfileError) as error:
             # Raising would make ckanext-harvest redeliver the message instead of failing the object.
             self._save_object_error(str(error), harvest_object)
             return False
@@ -314,11 +328,9 @@ class CivityHarvester(HarvesterBase):
             return False
 
         try:
-            self.setup_record_to_package_converter(
-                harvest_object.source.url,
-                self._get_harvest_config(harvest_object.source.config),
-            )
-        except MetadataProfileError as error:
+            harvest_config = self._get_harvest_config(harvest_object.source.config)
+            self.setup_record_to_package_converter(harvest_object.source.url, harvest_config)
+        except (HarvestSourceConfigError, MetadataProfileError) as error:
             # The profile of the source was retired or its configuration broken after the gather stage.
             # Raising would make ckanext-harvest redeliver the message instead of failing the object.
             self._save_object_error(str(error), harvest_object, "Import")
@@ -329,6 +341,8 @@ class CivityHarvester(HarvesterBase):
             datatype = identifier_harvest_object.get_id_type()
             # Label caches of this harvest job are scoped to it, see run_scope
             start_run(harvest_object.harvest_job_id)
+            # Only a new dataset is imported without the values CKAN rejects, and only when the source asks for it
+            drop_invalid_values = status == "new" and drops_invalid_values(harvest_config)
 
             if datatype == "dataset":
                 # Build mapping from dataseries GUID to package ID for the active dataset_series this source
@@ -365,9 +379,13 @@ class CivityHarvester(HarvesterBase):
             )
             return False
 
-        # TODO: the name of a package is generated from its title whenever the converter sets none, which it
-        # does not: so a package gets a new name on every update. Decide whether an update should keep the
-        # name it has.
+        if status == "change":
+            # A dataset keeps its name, and with it its URL, for as long as it exists. Generating one again would
+            # count the dataset's own name as taken and number it, so every harvest would give it another name.
+            existing_package = model.Package.get(harvest_object.package_id)
+            if existing_package:
+                package_dict["name"] = existing_package.name
+
         logger.info(
             "Generating package name from title [{}]".format(package_dict["title"])
         )
@@ -430,14 +448,15 @@ class CivityHarvester(HarvesterBase):
                 package_dict[ID] = str(uuid.uuid4())
                 
             package_id = self._create_or_update_package(
-                package_dict, "create", context, harvest_object
+                package_dict, "create", context, harvest_object, drop_invalid_values
             )
 
         elif status == "change":
             # Updating existing package, if all is well...
             package_dict[ID] = harvest_object.package_id
 
-            # Update existing package
+            # Update existing package. Never without a value CKAN rejects: that would erase the value the
+            # dataset has already, so the object fails and the dataset stays as it was.
             package_id = self._create_or_update_package(
                 package_dict, "update", context, harvest_object
             )
@@ -445,7 +464,7 @@ class CivityHarvester(HarvesterBase):
         # In case of success (package_id is defined in that case), create the resources
         if package_id:
             if not self._create_resources(
-                resources, package_id, package_dict["title"], context, harvest_object
+                resources, package_id, package_dict["title"], context, harvest_object, drop_invalid_values
             ):
                 return False
         else:
@@ -470,7 +489,7 @@ class CivityHarvester(HarvesterBase):
 
 
     def _create_or_update_package(
-        self, package_dict, create_or_update, context, harvest_object
+        self, package_dict, create_or_update, context, harvest_object, drop_invalid_values=False
     ):
         if "revision_id" in package_dict.keys():
             package_dict.pop("revision_id")
@@ -499,13 +518,16 @@ class CivityHarvester(HarvesterBase):
                 save_reference()
 
             try:
-                # CKAN rolls back on a validation error, so a create redoes the bookkeeping.
-                result, warning = call_dropping_invalid_values(
-                    toolkit.get_action(action),
-                    context,
-                    package_dict,
-                    before_retry=save_reference if is_create else None,
-                )
+                if drop_invalid_values and is_create:
+                    # CKAN rolls back on a validation error, so a create redoes the bookkeeping.
+                    result, warning = call_dropping_invalid_values(
+                        toolkit.get_action(action),
+                        context,
+                        package_dict,
+                        before_retry=save_reference,
+                    )
+                else:
+                    result, warning = toolkit.get_action(action)(context.copy(), package_dict), None
                 if warning:
                     # At once: the package is committed by now, and a later step that fails must not
                     # take the note that it was stored without a value with it.
@@ -577,7 +599,7 @@ class CivityHarvester(HarvesterBase):
         return False
 
     def _create_resources(
-        self, resource_dicts, package_id, package_title, context, harvest_object
+        self, resource_dicts, package_id, package_title, context, harvest_object, drop_invalid_values=False
     ):
         result = True
 
@@ -592,9 +614,12 @@ class CivityHarvester(HarvesterBase):
 
             resource_dict["package_id"] = package_id
             try:
-                resource_dict, warning = call_dropping_invalid_values(
-                    toolkit.get_action("resource_create"), context, resource_dict
-                )
+                if drop_invalid_values:
+                    resource_dict, warning = call_dropping_invalid_values(
+                        toolkit.get_action("resource_create"), context, resource_dict
+                    )
+                else:
+                    resource_dict, warning = toolkit.get_action("resource_create")(context.copy(), resource_dict), None
                 if warning:
                     self._save_object_error(
                         "%s (resource %s)" % (warning, resource_label), harvest_object, "Import"
@@ -692,7 +717,7 @@ class CivityHarvester(HarvesterBase):
         """
         Loads the source configuration JSON object into a dict for convenient access.
 
-        Raises MetadataProfileError when it is not a JSON object. A source saved before the
+        Raises HarvestSourceConfigError when it is not a JSON object. A source saved before the
         configuration was validated can hold anything, and every stage has to be able to report that
         instead of raising out of a queue consumer.
         """
@@ -702,11 +727,11 @@ class CivityHarvester(HarvesterBase):
         try:
             config_dict = json.loads(config_str)
         except ValueError as error:
-            raise MetadataProfileError(
+            raise HarvestSourceConfigError(
                 "The configuration of the harvest source is not valid JSON: {0}".format(error)
             )
         if not isinstance(config_dict, dict):
-            raise MetadataProfileError("The configuration of the harvest source must be a JSON object")
+            raise HarvestSourceConfigError("The configuration of the harvest source must be a JSON object")
 
         return config_dict
 

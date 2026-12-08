@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-A harvested dataset or distribution that holds a value CKAN rejects is imported without that value.
-Each dropped value is saved as an error of the harvest object as soon as the value is dropped (ckanext-harvest
-has no warning level), so that a later step of the import failing does not take it along.
+A source that sets ``"drop_invalid_values": true`` imports a new dataset or distribution that holds a value CKAN
+rejects without that value. Each dropped value is saved as an error of the harvest object as soon as the value is
+dropped (ckanext-harvest has no warning level), so that a later step of the import failing does not take it along.
+Without the setting, and for an update whatever the setting, the object fails and what is stored stays as it was.
 """
 
 from types import SimpleNamespace
@@ -15,13 +16,18 @@ import pytest
 from ckan.plugins import toolkit
 from ckanext.dcat.metadata_profiles import MetadataProfileError
 
-from ckanext.fairdatapoint.harvesters.civity_harvester import CivityHarvester
+from ckanext.fairdatapoint.harvesters.civity_harvester import (
+    CivityHarvester,
+    HarvestSourceConfigError,
+    drops_invalid_values,
+)
 
 MODULE = "ckanext.fairdatapoint.harvesters.civity_harvester"
 CONVERTER_MODULE = "ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_to_package_converter"
 DATASET = "dataset=https://fdp.example.org/dataset/1"
 DATASERIES = "dataseries=https://fdp.example.org/series/1"
 BAD_NUMBER = "number_of_records = 'lots'"
+DROPS = '{"drop_invalid_values": true}'
 
 
 class _MinimalHarvester(CivityHarvester):
@@ -92,7 +98,7 @@ def _import(harvester, harvest_object, actions):
     with patch(f"{MODULE}.model") as model, patch(f"{MODULE}.start_run"), patch(
         f"{MODULE}.toolkit.get_action", side_effect=lambda name: actions[name]
     ):
-        model.Package.get.return_value = SimpleNamespace(owner_org="org")
+        model.Package.get.return_value = SimpleNamespace(owner_org="org", name="stored-name")
         return harvester.import_stage(harvest_object)
 
 
@@ -105,10 +111,38 @@ def test_a_dataset_with_an_invalid_value_is_created_without_it(harvester):
     package = {"id": "pkg-id", "name": "n", "title": "T", "number_of_records": "lots"}
 
     with _patch_get_action(_rejects_a_bad_number(created)), _patch_session():
-        result = harvester._create_or_update_package(package, "create", {"user": "u"}, MagicMock())
+        result = harvester._create_or_update_package(
+            package, "create", {"user": "u"}, MagicMock(), drop_invalid_values=True
+        )
 
     assert result == "pkg-id"
     assert created == [{"id": "pkg-id", "name": "n", "title": "T"}]
+
+
+def test_a_dataset_with_an_invalid_value_is_rejected_unless_the_source_asks_otherwise(harvester):
+    created = []
+    package = {"id": "pkg-id", "name": "n", "title": "T", "number_of_records": "lots"}
+
+    with _patch_get_action(_rejects_a_bad_number(created)), _patch_session():
+        result = harvester._create_or_update_package(package, "create", {"user": "u"}, MagicMock())
+
+    assert result is None
+    assert created == []
+    assert "Error in [create] for package [T]" in _saved_messages(harvester)[-1]
+    assert "number_of_records" in package
+
+
+def test_an_update_is_never_stored_without_a_value_so_the_stored_one_stays(harvester):
+    # Whatever the source says: dropping on an update would take the value the dataset has away
+    created = []
+    package = {"id": "pkg-id", "name": "n", "title": "T", "number_of_records": "lots"}
+
+    with _patch_get_action(_rejects_a_bad_number(created)), _patch_session():
+        result = harvester._create_or_update_package(package, "update", {"user": "u"}, MagicMock())
+
+    assert result is None
+    assert created == []
+    assert "Error in [update] for package [T]" in _saved_messages(harvester)[-1]
 
 
 def test_the_dropped_value_is_saved_as_an_error_at_once(harvester):
@@ -116,7 +150,9 @@ def test_the_dropped_value_is_saved_as_an_error_at_once(harvester):
     package = {"id": "pkg-id", "name": "n", "title": "T", "number_of_records": "lots"}
 
     with _patch_get_action(_rejects_a_bad_number([])), _patch_session():
-        harvester._create_or_update_package(package, "create", {"user": "u"}, harvest_object)
+        harvester._create_or_update_package(
+            package, "create", {"user": "u"}, harvest_object, drop_invalid_values=True
+        )
 
     message, saved_for, stage = harvester._save_object_error.call_args[0]
     assert BAD_NUMBER in message and saved_for is harvest_object and stage == "Import"
@@ -127,7 +163,9 @@ def test_the_harvest_object_bookkeeping_is_redone_before_the_retry_of_a_create(h
     package = {"id": "pkg-id", "name": "n", "title": "T", "number_of_records": "lots"}
 
     with _patch_get_action(_rejects_a_bad_number([])), _patch_session():
-        harvester._create_or_update_package(package, "create", {"user": "u"}, harvest_object)
+        harvester._create_or_update_package(
+            package, "create", {"user": "u"}, harvest_object, drop_invalid_values=True
+        )
 
     # once before the create, once again before the retry
     assert harvest_object.add.call_count == 2
@@ -141,7 +179,9 @@ def test_a_dataset_that_cannot_be_helped_by_dropping_a_value_is_reported_as_befo
     package = {"id": "pkg-id", "name": "n", "title": "T"}
 
     with _patch_get_action(always_fails), _patch_session():
-        result = harvester._create_or_update_package(package, "create", {"user": "u"}, MagicMock())
+        result = harvester._create_or_update_package(
+            package, "create", {"user": "u"}, MagicMock(), drop_invalid_values=True
+        )
 
     assert result is None
     harvester._save_object_error.assert_called_once()
@@ -157,7 +197,9 @@ def test_a_dataset_that_still_fails_once_the_value_is_dropped_is_reported(harves
     package = {"id": "pkg-id", "name": "n", "title": "T", "number_of_records": "lots"}
 
     with _patch_get_action(fails_on_two_things), _patch_session():
-        result = harvester._create_or_update_package(package, "create", {"user": "u"}, MagicMock())
+        result = harvester._create_or_update_package(
+            package, "create", {"user": "u"}, MagicMock(), drop_invalid_values=True
+        )
 
     assert result is None
     # nothing was stored, and the failure is what the object reports
@@ -169,18 +211,32 @@ def test_a_resource_with_an_invalid_value_is_created_without_it_and_the_resource
     resource = {"name": "Extract", "number_of_records": "lots"}
 
     with _patch_get_action(_rejects_a_bad_number(created, returns=lambda data: dict(data))):
-        ok = harvester._create_resources([resource], "pkg-id", "T", {"user": "u"}, MagicMock())
+        ok = harvester._create_resources(
+            [resource], "pkg-id", "T", {"user": "u"}, MagicMock(), drop_invalid_values=True
+        )
 
     assert ok is True
     assert created == [{"name": "Extract", "package_id": "pkg-id"}]
     assert "(resource Extract)" in harvester._save_object_error.call_args[0][0]
 
 
+def test_a_resource_with_an_invalid_value_fails_the_import_unless_the_source_asks_otherwise(harvester):
+    created = []
+    resource = {"name": "Extract", "number_of_records": "lots"}
+
+    with _patch_get_action(_rejects_a_bad_number(created, returns=lambda data: dict(data))):
+        ok = harvester._create_resources([resource], "pkg-id", "T", {"user": "u"}, MagicMock())
+
+    assert ok is False
+    assert created == []
+    assert "Error creating resource [T]" in harvester._save_object_error.call_args[0][0]
+
+
 def test_a_resource_without_a_name_is_named_by_its_id(harvester):
     resource = {"id": "res-1", "number_of_records": "lots"}
 
     with _patch_get_action(_rejects_a_bad_number([], returns=lambda data: dict(data))):
-        harvester._create_resources([resource], "pkg-id", "T", {"user": "u"}, MagicMock())
+        harvester._create_resources([resource], "pkg-id", "T", {"user": "u"}, MagicMock(), drop_invalid_values=True)
 
     assert "(resource res-1)" in harvester._save_object_error.call_args[0][0]
 
@@ -204,7 +260,7 @@ class TestImportStageKeepsTheWarnings:
         harvester.package = {
             "id": "pkg-id", "name": "n", "title": "T", "number_of_records": "lots", "resources": [{"name": "R"}],
         }
-        return _harvest_object(guid=guid)
+        return _harvest_object(guid=guid, config=DROPS)
 
     def test_a_dropped_value_is_reported_when_a_resource_then_fails(self, harvester):
         def resource_fails(context, data):
@@ -257,7 +313,7 @@ class TestImportStageKeepsTheWarnings:
         session.rollback.assert_called_once_with()
         assert "Unexpected error creating resource [first]" in harvester._save_object_error.call_args[0][0]
 
-    def test_a_dropped_value_is_reported_for_an_update(self, harvester):
+    def test_an_update_with_an_invalid_value_fails_the_object_and_stores_nothing(self, harvester):
         created = []
         harvest_object = self.with_bad_number(harvester)
         harvest_object.extras = [SimpleNamespace(key="status", value="change")]
@@ -269,15 +325,40 @@ class TestImportStageKeepsTheWarnings:
             {"package_update": _rejects_a_bad_number(created), "resource_create": lambda c, d: dict(d)},
         )
 
+        assert result is False
+        assert created == []
+        assert "Error in [update] for package [T]" in _saved_messages(harvester)[-1]
+
+    def test_an_update_keeps_the_name_of_the_stored_dataset_whatever_the_title(self, harvester):
+        stored = []
+        harvester.package = {"id": "pkg-id", "name": "from-converter", "title": "A new title", "resources": []}
+        harvest_object = _harvest_object(status="change", package_id="existing-pkg")
+
+        def package_update(context, data):
+            stored.append(dict(data))
+            return data["id"]
+
+        result = _import(harvester, harvest_object, {"package_update": package_update})
+
         assert result is True
-        assert "number_of_records" not in created[0]
-        assert [BAD_NUMBER in message for message in _saved_messages(harvester)] == [True]
+        assert [(data["name"], data["title"]) for data in stored] == [("stored-name", "A new title")]
+
+    def test_a_new_dataset_with_an_invalid_value_fails_the_object_without_the_setting(self, harvester):
+        harvest_object = self.with_bad_number(harvester)
+        harvest_object.source.config = None
+        created = []
+
+        result = _import(harvester, harvest_object, {"package_create": _rejects_a_bad_number(created)})
+
+        assert result is False
+        assert created == []
+        assert "Error in [create] for package [T]" in _saved_messages(harvester)[-1]
 
     def test_a_dropped_value_is_reported_for_a_series(self, harvester):
         harvester.package = {"id": "series-id", "name": "s", "title": "S", "number_of_records": "lots", "resources": []}
 
         result = _import(
-            harvester, _harvest_object(guid=DATASERIES), {"package_create": _rejects_a_bad_number([])}
+            harvester, _harvest_object(guid=DATASERIES, config=DROPS), {"package_create": _rejects_a_bad_number([])}
         )
 
         assert result is True
@@ -413,9 +494,25 @@ class TestTheSourceConfiguration:
         assert CivityHarvester._get_harvest_config('{"profile": "a"}') == {"profile": "a"}
 
     @pytest.mark.parametrize("config", ["{not json", "[]", "3", "null"])
-    def test_anything_else_is_a_metadata_profile_error_for_the_stage_to_report(self, config):
-        with pytest.raises(MetadataProfileError, match="configuration of the harvest source"):
+    def test_anything_else_is_a_configuration_error_for_the_stage_to_report(self, config):
+        with pytest.raises(HarvestSourceConfigError, match="configuration of the harvest source"):
             CivityHarvester._get_harvest_config(config)
+
+    def test_a_configuration_error_is_not_a_profile_error(self):
+        # It is its own class so that a trace of it does not blame a metadata profile; stages catch both
+        assert issubclass(HarvestSourceConfigError, ValueError)
+        assert not issubclass(HarvestSourceConfigError, MetadataProfileError)
+
+
+class TestDropInvalidValues:
+    def test_the_boolean_true_asks_for_it(self):
+        assert drops_invalid_values({"drop_invalid_values": True}) is True
+
+    @pytest.mark.parametrize(
+        "config", [{}, None, {"drop_invalid_values": False}, {"drop_invalid_values": "true"}, {"drop_invalid_values": 1}]
+    )
+    def test_anything_else_does_not(self, config):
+        assert drops_invalid_values(config) is False
 
 
 class TestTheParserKeepsInvalidValues:

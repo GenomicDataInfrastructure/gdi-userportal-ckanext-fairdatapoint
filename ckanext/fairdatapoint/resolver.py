@@ -26,13 +26,35 @@ DEFAULT_LABEL_LANG = "en"
 # as the process, is used.
 SKIP_URIS: set[str] = set()
 SKIP_URIS_STORE = "skip_uris"
-REQUEST_TIMEOUT = 100  # seconds
+# URIs that could not be loaded for a reason that may be gone next time (see `_is_transient`), per harvest job: a
+# host that hangs costs one timeout per job, not one per dataset. Without a job the resolver remembers them for the
+# dataset it works on; never in the process-wide set, which would keep a blip until the consumer restarts.
+UNREACHABLE_URIS_STORE = "unreachable_uris"
+# A label is best effort: a host that does not answer is given up on soon. (connect, read) in seconds
+REQUEST_TIMEOUT = (5, 10)
 MAX_REDIRECTS = 5
 REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
 
 
 class UnsafeUriError(ValueError):
     """A URI that label resolution must not request"""
+
+
+class _Transient:
+    """What a loader returns when the request failed in a way that says nothing about the label
+
+    Falsy like a failed load (`False` is the source not having the label), so a caller that only asks
+    whether the graph was loaded needs no change. See `_is_transient`.
+    """
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "TRANSIENT"
+
+
+TRANSIENT = _Transient()
 
 
 def _resolve_addresses(hostname: str, port: int) -> set[str]:
@@ -210,6 +232,11 @@ def _skip_uris() -> set[str]:
     return SKIP_URIS if run_skip_uris is None else run_skip_uris
 
 
+def _is_transient_status(status_code: int) -> bool:
+    """Whether an HTTP status says nothing about the label: a server error, a request that timed out, a rate limit"""
+    return status_code >= 500 or status_code in (408, 429)
+
+
 def _is_transient(error: BaseException) -> bool:
     """Whether a failed request may succeed when it is made again, as opposed to the source not having the label
 
@@ -217,8 +244,13 @@ def _is_transient(error: BaseException) -> bool:
     (404), a refusal or content that is no RDF do.
     """
     if isinstance(error, requests.HTTPError) and error.response is not None:
-        return error.response.status_code >= 500 or error.response.status_code in (408, 429)
+        return _is_transient_status(error.response.status_code)
     return isinstance(error, (requests.ConnectionError, requests.Timeout))
+
+
+def _failed(error: BaseException) -> bool | _Transient:
+    """What a loader returns for a request that raised: `TRANSIENT`, or `False` for a label the source does not have"""
+    return TRANSIENT if _is_transient(error) else False
 
 
 def _canonicalize_uri(uri_str: str) -> str:
@@ -268,21 +300,22 @@ class resolvable_label_resolver:
 
     def __init__(self) -> None:
         self.label_graph = Graph()
-        # URIs that could not be loaded for a reason that may be gone next time (see `_is_transient`): not
-        # asked again by this resolver, which lives for one dataset, but not remembered for the harvest job
+        # `UNREACHABLE_URIS_STORE`, for the case that there is no harvest job: this resolver lives for one dataset
         self.unreachable: set[str] = set()
-        self._failed_transiently = False
 
     def is_unreachable(self, uri: str | URIRef) -> bool:
         """Whether loading `uri` failed in a way that says nothing about the label, so a missing label may be fetched later"""
-        return _canonicalize_uri(str(uri)) in self.unreachable
+        uri_str = _canonicalize_uri(str(uri))
+        return uri_str in self.unreachable or uri_str in (run_store(UNREACHABLE_URIS_STORE, set) or ())
 
-    def _remember_failure(self, uri_str: str, skip_uris: set[str]) -> None:
-        """A URI that did not load is not asked for again: by the harvest job if the source has no label, else by this resolver"""
-        if self._failed_transiently:
-            self.unreachable.add(uri_str)
-        else:
+    def _remember_failure(self, uri_str: str, skip_uris: set[str], outcome: object) -> None:
+        """A URI that did not load is not asked for again: by the harvest job, or for a transient failure also
+        without one, by this resolver"""
+        if outcome is not TRANSIENT:
             skip_uris.add(uri_str)
+            return
+        job_store = run_store(UNREACHABLE_URIS_STORE, set)
+        (self.unreachable if job_store is None else job_store).add(uri_str)
 
     def literal_dict_from_graph(
         self, subject: str | URIRef, languages: Sequence[str] | None = None
@@ -356,7 +389,7 @@ class resolvable_label_resolver:
 
         return lang_dict
 
-    def _load_wikidata_graph(self, uri: str) -> bool:
+    def _load_wikidata_graph(self, uri: str) -> bool | _Transient:
         """Load RDF from Wikidata using Special:EntityData endpoint.
 
         Parameters
@@ -366,8 +399,9 @@ class resolvable_label_resolver:
 
         Returns
         -------
-        bool
-            True if successful, False otherwise
+        bool | _Transient
+            True if successful, False otherwise, `TRANSIENT` if the request failed in a way that says
+            nothing about the label
         """
         parsed_uri = urlparse(uri)
         entity_id = None
@@ -396,10 +430,9 @@ class resolvable_label_resolver:
             return True
         except Exception as e:
             log.warning("Error loading Wikidata URI %s: %s", uri, str(e))
-            self._failed_transiently = _is_transient(e)
-            return False
+            return _failed(e)
 
-    def _load_bioontology_graph(self, uri: str) -> bool:
+    def _load_bioontology_graph(self, uri: str) -> bool | _Transient:
         """Load RDF from the BioPortal (BioOntology) API using JSON-LD format.
 
         Needs the ckanext.fairdatapoint.bioportal_api_key setting; without it the URI is not loaded.
@@ -411,8 +444,9 @@ class resolvable_label_resolver:
 
         Returns
         -------
-        bool
-            True if successful, False otherwise
+        bool | _Transient
+            True if successful, False otherwise, `TRANSIENT` if the request failed in a way that says
+            nothing about the label
         """
         if "/ontology/" not in uri:
             log.warning("BioOntology URI does not contain '/ontology/': %s", uri)
@@ -439,12 +473,10 @@ class resolvable_label_resolver:
                 return True
             else:
                 log.error("Failed to fetch BioOntology data: %s", response.status_code)
-                self._failed_transiently = response.status_code >= 500 or response.status_code in (408, 429)
-                return False
+                return TRANSIENT if _is_transient_status(response.status_code) else False
         except Exception as e:
             log.warning("Error loading BioOntology URI %s: %s", uri, str(e))
-            self._failed_transiently = _is_transient(e)
-            return False
+            return _failed(e)
 
     def _icd10_get(self, release: str, lang: str, endpoint: str, concept_id: str):
         """GET an endpoint of the public WHO ICD-10 browser."""
@@ -491,7 +523,7 @@ class resolvable_label_resolver:
         first, last = min(blocks, key=span)
         return f"{first}-{last}"
 
-    def _load_icd10_graph(self, uri: str) -> bool:
+    def _load_icd10_graph(self, uri: str) -> bool | _Transient:
         """Load the label of an ICD-10 code from the public WHO ICD-10 browser.
 
         ICD-10 URIs like http://icd.who.int/browse10/2019/en#/Y59.0 are links into a
@@ -508,8 +540,9 @@ class resolvable_label_resolver:
 
         Returns
         -------
-        bool
-            True if the label was added, False otherwise
+        bool | _Transient
+            True if the label was added, False otherwise, `TRANSIENT` if the request failed in a way that
+            says nothing about the label
         """
         match = ICD10_URI_RE.match(uri)
         if not match:
@@ -537,10 +570,9 @@ class resolvable_label_resolver:
             return False
         except Exception as e:
             log.warning("Error loading ICD-10 URI %s: %s", uri, str(e))
-            self._failed_transiently = _is_transient(e)
-            return False
+            return _failed(e)
 
-    def _load_generic_graph(self, uri: str) -> bool:
+    def _load_generic_graph(self, uri: str) -> bool | _Transient:
         """Load RDF from a generic HTTP URI with format negotiation.
 
         Attempts parsing with multiple formats: default (auto-detect),
@@ -553,8 +585,9 @@ class resolvable_label_resolver:
 
         Returns
         -------
-        bool
-            True if successful, False otherwise
+        bool | _Transient
+            True if successful, False otherwise, `TRANSIENT` if the request failed in a way that says
+            nothing about the label
         """
         try:
             headers = {
@@ -584,8 +617,7 @@ class resolvable_label_resolver:
             return False
         except Exception as e:
             log.warning("Error fetching URI %s: %s", uri, str(e))
-            self._failed_transiently = _is_transient(e)
-            return False
+            return _failed(e)
 
     def load_graph(self, uri: str | URIRef, empty_graph: bool = False) -> Graph:
         """Load RDF graph from a URI using appropriate method based on domain.
@@ -605,34 +637,27 @@ class resolvable_label_resolver:
         uri_str = _canonicalize_uri(str(uri))
         skip_uris = _skip_uris()
 
-        if uri_str in skip_uris or uri_str in self.unreachable:
+        if uri_str in skip_uris or self.is_unreachable(uri_str):
             return self.label_graph
 
         if empty_graph:
             del self.label_graph
             self.label_graph = Graph()
 
-        self._failed_transiently = False
         try:
+            loader = self._load_generic_graph  # unless a custom loader matches, which is then the only one tried
             for matches, loader_name in CUSTOM_LOADERS:
                 if matches(uri_str):
                     loader = getattr(self, loader_name)
-                    if loader(uri_str):
-                        return self.label_graph
-                    self._remember_failure(uri_str, skip_uris)
-                    return self.label_graph
+                    break
 
-            # No custom loader matched, fall back to generic HTTP loading
-            if self._load_generic_graph(uri_str):
-                return self.label_graph
-            else:
-                self._remember_failure(uri_str, skip_uris)
-                return self.label_graph
+            outcome = loader(uri_str)
+            if not outcome:
+                self._remember_failure(uri_str, skip_uris, outcome)
 
         except Exception as e:
             log.warning("Error loading graph from %s: %s", uri_str, str(e))
-            self._failed_transiently = _is_transient(e)
-            self._remember_failure(uri_str, skip_uris)
+            self._remember_failure(uri_str, skip_uris, _failed(e))
         return self.label_graph
 
     def load_and_translate_uri(
