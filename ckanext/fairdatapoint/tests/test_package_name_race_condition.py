@@ -126,7 +126,7 @@ class TestCreatePackageRetriesOnNameConflict:
             harvester, "_gen_new_name", return_value="some-title1"
         ), patch.object(harvester, "_save_object_error") as save_object_error:
             result = harvester._create_or_update_package(
-                package_dict, "create", context, harvest_object
+                package_dict, "create", context, harvest_object, drop_invalid_values=True
             )
 
         assert result == {"id": "pkg-id"}
