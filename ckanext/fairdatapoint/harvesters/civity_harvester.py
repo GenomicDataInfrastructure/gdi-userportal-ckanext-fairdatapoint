@@ -14,15 +14,22 @@ from abc import abstractmethod
 
 import ckan.plugins.toolkit as toolkit
 from ckan import model
+import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
+from ckanext.dcat.harvesters.base import DCATHarvester
 from ckanext.dcat.harvesters.invalid_values import call_dropping_invalid_values
+# The key of the source configuration and how it is read are those of the DCAT RDF harvester: one setting
+# means the same in every harvester of the deployment. FDP drops a value on a create only (see import_stage).
+from ckanext.dcat.harvesters.rdf import DROP_INVALID_VALUES_KEY as DROP_INVALID_VALUES  # noqa: F401
+from ckanext.dcat.harvesters.rdf import drops_invalid_values
 from ckanext.dcat.metadata_profiles import MetadataProfileError
 from ckanext.fairdatapoint.harvesters.domain.identifier import Identifier
 from ckanext.fairdatapoint.run_scope import start_run
 from ckanext.harvest.harvesters import HarvesterBase
 from ckanext.harvest.model import HarvestObject
 from ckanext.harvest.model import HarvestObjectExtra as HOExtra
+from ckanext.harvest.model import HarvestSource
 
 ID = "id"
 
@@ -51,16 +58,6 @@ class CivityHarvesterException(Exception):
 
 class HarvestSourceConfigError(ValueError):
     """The configuration of a harvest source cannot be used (not JSON, not an object, a bad timeout)."""
-
-
-# Source config key: import a new dataset without the values CKAN rejects, and report each one. Off by default: a
-# dataset with a value that does not validate is then rejected, and what is stored stays as it was.
-DROP_INVALID_VALUES = "drop_invalid_values"
-
-
-def drops_invalid_values(harvest_config_dict):
-    """Whether the source asked for its new datasets to be imported without the values CKAN rejects."""
-    return isinstance(harvest_config_dict, dict) and harvest_config_dict.get(DROP_INVALID_VALUES) is True
 
 
 class CivityHarvester(HarvesterBase):
@@ -341,8 +338,6 @@ class CivityHarvester(HarvesterBase):
             datatype = identifier_harvest_object.get_id_type()
             # Label caches of this harvest job are scoped to it, see run_scope
             start_run(harvest_object.harvest_job_id)
-            # Only a new dataset is imported without the values CKAN rejects, and only when the source asks for it
-            drop_invalid_values = status == "new" and drops_invalid_values(harvest_config)
 
             if datatype == "dataset":
                 # Build mapping from dataseries GUID to package ID for the active dataset_series this source
@@ -378,6 +373,21 @@ class CivityHarvester(HarvesterBase):
                 harvest_object,
             )
             return False
+
+        if status == "new":
+            adopted = self._find_package_to_adopt(harvest_object, identifier_harvest_object)
+            if adopted:
+                # What a source finds again after its harvest history was cleared: an update, not a second copy
+                logger.info(
+                    "Adopting the existing package [%s] for guid [%s] instead of creating one",
+                    adopted.name,
+                    harvest_object.guid,
+                )
+                status = "change"
+                harvest_object.package_id = adopted.id
+
+        # Only a new dataset is imported without the values CKAN rejects, and only when the source asks for it
+        drop_invalid_values = status == "new" and drops_invalid_values(harvest_config)
 
         if status == "change":
             # A dataset keeps its name, and with it its URL, for as long as it exists. Generating one again would
@@ -487,6 +497,76 @@ class CivityHarvester(HarvesterBase):
         logger.debug("Finished import stage for harvest_object [%s]", harvest_object.id)
         return True
 
+
+    # How the DCAT harvesters read the datasets with a `guid` extra, on every CKAN version
+    _read_datasets_from_db = DCATHarvester._read_datasets_from_db
+
+    def _find_package_to_adopt(self, harvest_object, identifier):
+        """
+        The active package this source has to update for a record that it has no current object for, or None.
+
+        A source that has no current object for a record takes the record for new. That is right for a record
+        the source never had, but not for a source whose harvest history was cleared
+        (``ckan harvester source clear-history`` without ``-k`` deletes every harvest object of the source and
+        keeps its datasets): a second package would be created next to the first, which no harvest updates or
+        deletes after that. The rules are those of the DCAT RDF harvester (ckanext-dcat ``_find_existing_package``):
+
+        - a package that an earlier object of this source points at is found first;
+        - else a package that has the record in its ``guid`` extra, is in the organization of the source and was
+          imported by no active source. A package of another organization, or one an active source imported (two
+          sources can publish the same record), is never taken over. A package nobody imported that has the guid
+          in the organization of the source (made by hand) cannot be told from the first case and is adopted.
+
+        Not the guid of the harvest object but the last value of it is what the ``guid`` extra holds (see
+        ``import_stage``), so that is what is looked up.
+        """
+        is_series = identifier.get_id_type() == "dataseries"
+
+        def of_the_type(packages):
+            if is_series:
+                return packages.filter(model.Package.type == "dataset_series")
+            return packages.filter(model.Package.type != "dataset_series")
+
+        imported = (
+            model.Session.query(HarvestObject.package_id)
+            .filter(HarvestObject.guid == str(harvest_object.guid))
+            .filter(HarvestObject.harvest_source_id == harvest_object.harvest_source_id)
+            .filter(HarvestObject.package_id.isnot(None))
+        )
+        own = of_the_type(
+            model.Session.query(model.Package)
+            .filter(model.Package.id.in_(imported))
+            .filter(model.Package.state == "active")
+        ).first()
+        if own:
+            return own
+
+        with_the_guid = [row.id for row in self._read_datasets_from_db(identifier.get_id_value())]
+        if not with_the_guid:
+            return None
+
+        source = model.Package.get(harvest_object.harvest_source_id)
+        organization = source.owner_org if source else None
+
+        # The flag is nullable and defaults to True: only an explicit False is a deleted source
+        of_active_sources = (
+            model.Session.query(HarvestObject.package_id)
+            .join(HarvestSource, HarvestSource.id == HarvestObject.harvest_source_id)
+            .filter(HarvestObject.package_id.isnot(None))
+            .filter(HarvestSource.active.isnot(False))
+        )
+        orphans = (
+            model.Session.query(model.Package)
+            .filter(model.Package.id.in_(with_the_guid))
+            .filter(model.Package.state == "active")
+            .filter(~model.Package.id.in_(of_active_sources))
+        )
+        if organization:
+            orphans = orphans.filter(model.Package.owner_org == organization)
+        else:
+            orphans = orphans.filter(sa.or_(model.Package.owner_org.is_(None), model.Package.owner_org == ""))
+
+        return of_the_type(orphans).first()
 
     def _create_or_update_package(
         self, package_dict, create_or_update, context, harvest_object, drop_invalid_values=False
