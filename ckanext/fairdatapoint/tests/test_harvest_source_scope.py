@@ -29,6 +29,8 @@ class _Harvester(CivityHarvester):
     """What the converter hands the import is set by the test; the record provider answers with the GUIDs."""
 
     guids = ()
+    #: the name the converter gives the package; None leaves it out, as the converter of an FDP does
+    name = "t"
 
     def setup_record_provider(self, harvest_url, harvest_config_dict):
         self.record_provider = MagicMock()
@@ -37,7 +39,7 @@ class _Harvester(CivityHarvester):
     def setup_record_to_package_converter(self, harvest_url, harvest_config_dict):
         self.record_to_package_converter = MagicMock()
         self.record_to_package_converter.record_to_package.side_effect = lambda *args, **kwargs: {
-            "title": "T", "name": "t", "owner_org": "org", "resources": [],
+            "title": "T", "owner_org": "org", "resources": [], **({"name": self.name} if self.name else {}),
         }
 
     @staticmethod
@@ -58,7 +60,8 @@ def harvester():
     instance = _Harvester()
     instance.guids = ()
     yield instance
-    vars(instance).pop("guids", None)
+    for attribute in ("guids", "name"):
+        vars(instance).pop(attribute, None)
 
 
 @pytest.fixture
@@ -187,3 +190,57 @@ class TestTwoSourcesWithTheSameGuid:
         mapping_of_a = harvester.record_to_package_converter.record_to_package.call_args.kwargs["series_mapping"]
 
         assert mapping_of_a == {SERIES + "-a": {"id": series_a.id}}
+
+
+@pytest.mark.ckan_config("ckan.plugins", "harvest scheming_datasets")
+@pytest.mark.usefixtures("with_plugins", "harvest_db")
+class TestADatasetKeepsItsName:
+    """Generating a name again counts the dataset's own name as taken: each harvest would number it differently."""
+
+    @staticmethod
+    def stored_names(harvester, harvest_object, package):
+        names = []
+
+        def store(self, package_dict, create_or_update, context, harvest_object, *args):
+            names.append(package_dict["name"])
+            return package.id
+
+        with patch(f"{MODULE}.start_run"), patch.object(_Harvester, "_create_or_update_package", store):
+            assert harvester.import_stage(harvest_object) is True
+        return names
+
+    def test_an_update_keeps_the_stored_name_harvest_after_harvest(self, harvester):
+        harvester.name = None
+        source = _source("a")
+        package = _package("stored-name")
+        names = []
+        for _ in range(3):
+            harvest_object = _current_object(source, DATASET, package)
+            harvest_object.content = "<rdf/>"
+            harvest_object.save()
+            names += self.stored_names(harvester, harvest_object, package)
+
+        # `_gen_new_name` would give "t", "t1", ... here, and never the name the dataset has
+        assert names == ["stored-name"] * 3
+
+    def test_a_dataset_whose_title_changed_keeps_its_name_and_so_its_url(self, harvester):
+        harvester.name = None
+        source = _source("a")
+        package = _package("first-title")
+        harvest_object = _current_object(source, DATASET, package)
+        harvest_object.content = "<rdf/>"
+        harvest_object.save()
+
+        # The converter hands the title "T", which is not the title the name was made from
+        assert self.stored_names(harvester, harvest_object, package) == ["first-title"]
+
+    def test_a_new_dataset_gets_a_name_made_from_its_title(self, harvester):
+        harvester.name = None
+        source = _source("a")
+        harvest_object = _current_object(source, DATASET, status="new")
+        harvest_object.content = "<rdf/>"
+        harvest_object.save()
+        package = _package("something-else")
+
+        (name,) = self.stored_names(harvester, harvest_object, package)
+        assert name.startswith("t") and name != "something-else"

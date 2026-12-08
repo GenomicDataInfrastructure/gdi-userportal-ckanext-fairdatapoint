@@ -19,7 +19,7 @@ from ckanext.dcat.metadata_profiles import MetadataProfileError
 from ckanext.dcat.profiles import base
 
 from ckanext.fairdatapoint.harvesters import fair_data_point_civity_harvester as harvester_module
-from ckanext.fairdatapoint.harvesters.civity_harvester import CivityHarvester
+from ckanext.fairdatapoint.harvesters.civity_harvester import CivityHarvester, HarvestSourceConfigError
 from ckanext.fairdatapoint.harvesters.domain import fair_data_point_record_to_package_converter as converter_module
 from ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_to_package_converter import (
     FairDataPointRecordToPackageConverter,
@@ -355,8 +355,20 @@ class TestValidateConfig:
 
     @pytest.mark.parametrize("value", ['"abc"', "null", '"1.5"', "[]"])
     def test_rejects_a_request_timeout_that_is_not_an_integer(self, validate, value):
-        with pytest.raises(MetadataProfileError, match="request timeout.*must be an integer"):
+        with pytest.raises(HarvestSourceConfigError, match="request timeout.*must be an integer"):
             validate('{"request_timeout": %s}' % value)
+
+    @pytest.mark.parametrize("value", ["true", "false"])
+    def test_accepts_drop_invalid_values_as_a_boolean(self, validate, value):
+        config = '{"drop_invalid_values": %s}' % value
+
+        assert validate(config) == config
+
+    @pytest.mark.parametrize("value", ['"true"', "1", "null", "[]"])
+    def test_rejects_drop_invalid_values_that_is_not_a_boolean(self, validate, value):
+        # "true" as text would be read as off: say so when the source is saved
+        with pytest.raises(ValueError, match="'drop_invalid_values' must be true or false"):
+            validate('{"drop_invalid_values": %s}' % value)
 
     @pytest.mark.parametrize("value", ["25", '"25"'])
     def test_accepts_a_request_timeout_that_is_an_integer(self, validate, value):
@@ -457,6 +469,31 @@ class TestHarvestJob:
             "RDF profiles: fairdatapoint_dcat_ap, from: profile"
         ) in caplog.messages
 
+    def warnings(self, caplog):
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+    def test_a_legacy_chain_is_said_to_be_outside_the_metadata_profiles_when_the_deployment_enables_another(self, caplog):
+        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
+            self.gather({"profile": "fairdatapoint_dcat_ap"}, config=BOTH)
+
+        (warning,) = self.warnings(caplog)
+        assert "Harvest source source-1 uses the 'profile' key (fairdatapoint_dcat_ap)" in warning
+        assert "healthdcat_r8, gdi_current" in warning
+        assert "adds euro_dcat_ap_nl" in warning
+
+    def test_a_legacy_chain_on_a_deployment_with_only_gdi_current_is_not_warned_about(self, caplog):
+        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
+            self.gather({"profile": "fairdatapoint_dcat_ap"}, config=ONLY_GDI)
+
+        assert self.warnings(caplog) == []
+
+    @pytest.mark.parametrize("source_config", [{}, {"metadata_profile": "healthdcat_r8"}])
+    def test_a_source_with_a_metadata_profile_is_not_warned_about(self, caplog, source_config):
+        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
+            self.gather(source_config, config=BOTH)
+
+        assert self.warnings(caplog) == []
+
     @pytest.mark.parametrize("value", ['"abc"', "null", '"1.5"'])
     def test_a_timeout_that_is_not_an_integer_fails_the_job(self, value):
         # asint raises ValueError for these, which the gather stage proper would not catch
@@ -497,21 +534,7 @@ class TestHarvestJob:
         assert job.id == "job-1"
 
 
-class TestConformanceWarning:
-    """The harvest log names the profile a stored dataset falls short of; it never changes the import."""
-
-    SHORT = {
-        "access_layer": "NON_PUBLIC",
-        "profiles": {
-            "gdi_current": {"conformant": True, "mandatory": 0, "missing": []},
-            "healthdcat_r8": {
-                "conformant": False,
-                "mandatory": 14,
-                "missing": [{"property": "health data access body", "fields": ["hdab"]}, {"property": "keyword", "fields": ["tags"]}],
-            },
-        },
-    }
-
+class TestImportStageOfASourceWhoseProfileWasRetired:
     @staticmethod
     def harvest_object(source_config=None, guid=GUID, status="new", package_id="pkg-1"):
         return SimpleNamespace(
@@ -521,158 +544,6 @@ class TestConformanceWarning:
             source=SimpleNamespace(id="source-1", url="https://fdp.example.org", config=json.dumps(source_config or {})),
             extras=[SimpleNamespace(key="status", value=status)],
         )
-
-    def import_(self, harvest_object, action_result=None, super_result=True, config=BOTH, get_action=None):
-        harvester = FairDataPointCivityHarvester()
-        action = mock.MagicMock(return_value=action_result or self.SHORT)
-        get_action = get_action or mock.MagicMock(return_value=action)
-        # On the class and undone afterwards: a harvester is a singleton plugin
-        with mock.patch.object(FairDataPointCivityHarvester, "_get_user_name", return_value="site-user"), \
-                mock.patch.object(harvester_module, "toolkit", SimpleNamespace(config=config, get_action=get_action)), \
-                mock.patch.object(CivityHarvester, "import_stage", return_value=super_result):
-            result = harvester.import_stage(harvest_object)
-        return result, action, get_action
-
-    def warnings(self, caplog):
-        return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-
-    def test_names_the_profile_the_layer_and_what_is_missing(self, caplog):
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
-            result, action, get_action = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}))
-
-        assert result is True
-        get_action.assert_called_once_with("gdi_metadata_profile_conformance")
-        action.assert_called_once_with({"ignore_auth": True, "user": "site-user"}, {"id": "pkg-1"})
-        assert self.warnings(caplog) == [
-            "Dataset pkg-1 (harvest object object-1) does not conform to metadata profile 'healthdcat_r8'"
-            " at access layer NON_PUBLIC: health data access body, keyword"
-        ]
-
-    def test_holds_a_source_without_a_profile_to_the_main_profile(self, caplog):
-        # gdi_current has no mandatory properties, so only a main profile with rules can fall short
-        no_layer = {
-            "access_layer": None,
-            "profiles": {"healthdcat_r8": {"conformant": False, "mandatory": 0, "missing": [], "reason": "access rights is missing"}},
-        }
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
-            self.import_(self.harvest_object(), action_result=no_layer, config=R8_IS_MAIN)
-
-        assert self.warnings(caplog) == [
-            "Dataset pkg-1 (harvest object object-1) does not conform to metadata profile 'healthdcat_r8'"
-            " at access layer unknown: access rights is missing"
-        ]
-
-    def test_a_source_held_to_gdi_current_never_warns(self, caplog):
-        satisfied = {"access_layer": None, "profiles": {"gdi_current": {"conformant": True, "mandatory": 0, "missing": []}}}
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
-            self.import_(self.harvest_object(), action_result=satisfied)
-
-        assert self.warnings(caplog) == []
-
-    def test_holds_the_dataset_only_to_the_profile_of_its_source(self, caplog):
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
-            self.import_(self.harvest_object({"metadata_profile": "gdi_current"}))  # r8 fails, gdi_current does not
-
-        assert self.warnings(caplog) == []
-
-    def test_a_conforming_dataset_logs_nothing(self, caplog):
-        fine = {"access_layer": "PUBLIC", "profiles": {"healthdcat_r8": {"conformant": True, "mandatory": 10, "missing": []}}}
-        with caplog.at_level(logging.DEBUG, logger=harvester_module.log.name):
-            self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), action_result=fine)
-
-        assert caplog.records == []
-
-    def test_a_raw_rdf_chain_names_no_profile_to_check(self):
-        _, action, get_action = self.import_(self.harvest_object({"profile": "fairdatapoint_dcat_ap"}))
-
-        get_action.assert_not_called()
-        action.assert_not_called()
-
-    @pytest.mark.parametrize("super_result", [False, "unchanged"])
-    def test_only_a_stored_dataset_is_checked(self, super_result):
-        result, action, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), super_result=super_result)
-
-        assert result == super_result
-        action.assert_not_called()
-
-    def test_a_deleted_dataset_is_not_checked(self):
-        _, action, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}, status="delete"))
-
-        action.assert_not_called()
-
-    def test_a_series_is_not_checked(self):
-        _, action, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}, guid="dataseries=https://fdp.example.org/series/1"))
-
-        action.assert_not_called()
-
-    def test_a_deployment_without_the_conformance_action_imports_quietly(self, caplog):
-        with caplog.at_level(logging.DEBUG, logger=harvester_module.log.name):
-            result, _, _ = self.import_(
-                self.harvest_object({"metadata_profile": "healthdcat_r8"}), get_action=mock.MagicMock(side_effect=KeyError("gdi_metadata_profile_conformance"))
-            )
-
-        assert result is True
-        assert self.warnings(caplog) == []
-
-    def test_a_profile_the_action_does_not_report_is_said_not_to_be_checked(self, caplog):
-        # An absent profile must not read as "conformant": the check did not happen
-        only_gdi = {"access_layer": None, "profiles": {"gdi_current": {"conformant": True, "mandatory": 0, "missing": []}}}
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
-            result, _, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), action_result=only_gdi)
-
-        assert result is True
-        assert self.warnings(caplog) == [
-            "The conformance of dataset pkg-1 (harvest object object-1) was not checked:"
-            " gdi_metadata_profile_conformance does not report metadata profile 'healthdcat_r8'"
-        ]
-
-    def test_a_result_without_profiles_is_said_not_to_be_checked(self, caplog):
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
-            self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), action_result={"access_layer": None})
-
-        assert len(self.warnings(caplog)) == 1 and "was not checked" in self.warnings(caplog)[0]
-
-    def test_an_import_that_names_no_dataset_is_said_not_to_be_checked(self, caplog):
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
-            result, action, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}, package_id=None))
-
-        assert result is True
-        action.assert_not_called()
-        assert self.warnings(caplog) == [
-            "The conformance of harvest object object-1 was not checked: it names no dataset"
-        ]
-
-    def test_a_rollback_that_fails_too_still_never_fails_the_import(self, caplog):
-        broken = mock.MagicMock(return_value=mock.MagicMock(side_effect=RuntimeError("boom")))
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name), \
-                mock.patch.object(harvester_module, "model") as model:
-            model.Session.rollback.side_effect = RuntimeError("the database is gone")
-            result, _, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), get_action=broken)
-
-        assert result is True
-        assert self.warnings(caplog) == [
-            "Rolling back after the conformance check failed too: the database is gone",
-            "Could not compute the conformance of the dataset of harvest object object-1: boom",
-        ]
-
-    def test_a_failing_check_never_fails_the_import(self, caplog):
-        broken = mock.MagicMock(return_value=mock.MagicMock(side_effect=RuntimeError("boom")))
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name), \
-                mock.patch.object(harvester_module, "model") as model:
-            result, _, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), get_action=broken)
-
-        assert result is True
-        # a database error inside the check must not leave the shared session needing a rollback
-        model.Session.rollback.assert_called_once_with()
-        assert self.warnings(caplog) == ["Could not compute the conformance of the dataset of harvest object object-1: boom"]
-
-    def test_a_source_whose_profile_was_retired_still_imports_what_the_base_stored(self, caplog):
-        with caplog.at_level(logging.INFO, logger=harvester_module.log.name):
-            result, action, _ = self.import_(self.harvest_object({"metadata_profile": "healthdcat_r8"}), config=ONLY_GDI)
-
-        assert result is True
-        action.assert_not_called()
-        assert len(self.warnings(caplog)) == 1 and "Could not compute" in self.warnings(caplog)[0]
 
     def test_a_retired_profile_fails_the_object_instead_of_raising_out_of_the_import(self):
         # Without the base import stage mocked: the profile is read when the import sets up its converter

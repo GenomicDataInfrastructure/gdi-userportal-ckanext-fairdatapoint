@@ -46,23 +46,37 @@ A harvest source picks one of the metadata profiles the deployment enables (`GDI
   that is not an integer also fails the object in the fetch stage.
 - The FAIR data point clean-up (tags, labels) runs whichever profile is selected. `gdi_current` already includes it
   (`fairdatapoint_dcat_ap`); for other profiles `fairdatapoint_additive` is added after the profile's own RDF profiles.
-- When `ckanext-gdi-userportal` is installed, the import stage logs a WARNING for each dataset that does not conform
-  to the source's profile at its access layer, naming the missing properties (for example `Dataset <id> (harvest
-  object <id>) does not conform to metadata profile 'healthdcat_r8' at access layer NON_PUBLIC: keyword`). It is
-  information only: it never blocks or fails an import, and it goes to the CKAN log, not to the harvest report. A line
-  in the log also says when the check could not be made (the action does not report the source's profile, or the
-  import names no dataset). A source with a raw `profile` chain names no profile to check.
-- A value CKAN rejects (for example a `number_of_records` that is not a number) is left out and the dataset is
-  imported without it. Each dropped value is saved as an error of the harvest object, as soon as it is dropped;
-  ckanext-harvest has no warning level, so such a dataset counts as errored in the harvest report. A resource that
-  cannot be created fails the object with that error, whatever it is, and the resources after it are still created.
+- A value CKAN rejects (for example a `number_of_records` that is not a number) fails the object with CKAN's error,
+  and what is stored stays as it was. A source that sets `"drop_invalid_values": true` imports a **new** dataset
+  without such a value instead; each dropped value is saved as an error of the harvest object, as soon as it is
+  dropped, and ckanext-harvest has no warning level, so such a dataset counts as errored in the harvest report. An
+  update never drops a value, whatever the setting: that would erase the value the dataset already has. A resource
+  that cannot be created fails the object with that error, whatever it is, and the resources after it are still
+  created.
+- A dataset keeps the name it was created with, and so its URL, however often it is harvested. Its title may change;
+  its name does not.
+- Where the conformance of a dataset to a metadata profile is shown: ckanext-gdi-userportal computes it on demand (the
+  dataset page, the search badge, a report for sysadmins and `ckan profiles conformance`). The harvester does not
+  report it.
 - A dataset is linked to the dataset series that the same source imported. A series that this source has not imported
   yet, or at all, is named in a WARNING in the log, and the link is made on the harvest that finds the series.
 
-The older `profile` key still works as an explicit override. It is a chain of RDF profile names separated by spaces or
-commas (for example `"fairdatapoint_dcat_ap euro_dcat_ap_nl"`), read the way ckanext-dcat reads it, and no profile is
-added to it. Setting both `metadata_profile` and
-`profile` is rejected, and `profile` is checked against the installed RDF profiles when the source is saved.
+The older `profile` key is legacy but still supported, as an explicit override. It is a chain of RDF profile names
+separated by spaces or commas (for example `"fairdatapoint_dcat_ap euro_dcat_ap_nl"`), read the way ckanext-dcat reads
+it, and no profile is added to it. Setting both `metadata_profile` and `profile` is rejected, and `profile` is checked
+against the installed RDF profiles when the source is saved. A deployment that enables a metadata profile other than
+`gdi_current` gets a WARNING in the gather stage for each source that still uses `profile`.
+
+Moving a source from `profile` to `metadata_profile` is not neutral. With `"profile": "fairdatapoint_dcat_ap"`
+the source is parsed with that one RDF profile; with `"metadata_profile": "gdi_current"` (or no key at all) it is
+parsed with `fairdatapoint_dcat_ap` **and** `euro_dcat_ap_nl`. Re-harvest and compare before moving a source.
+
+### Clearing the harvest history
+
+Clear the history of a source with `-k`: `ckan harvester source clear-history -k 1 <SOURCE_ID_OR_NAME>`. The option
+takes a value, and any value turns it on (even `false`); leave `-k` out to turn it off. Without it every harvest
+object is deleted, the next harvest takes each record for new, and each dataset is created a second time next to the
+old one.
 
 To run the harvester from the command line:
 
