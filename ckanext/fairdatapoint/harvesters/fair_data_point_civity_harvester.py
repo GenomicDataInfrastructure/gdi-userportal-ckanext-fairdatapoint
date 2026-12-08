@@ -5,8 +5,9 @@
 import json
 import logging
 
-from ckan.plugins import toolkit
+from ckan.plugins import implements, toolkit
 
+from ckanext.dcat.interfaces import IDCATRDFHarvester
 from ckanext.dcat.metadata_profiles import (
     ORIGIN_RDF_PROFILE,
     MetadataProfileError,
@@ -32,6 +33,7 @@ from ckanext.fairdatapoint.harvesters.domain.fair_data_point_record_to_package_c
     FairDataPointRecordToPackageConverter,
 )
 from ckanext.fairdatapoint.harvesters.metadata_profile import resolve_fdp_profile
+from ckanext.fairdatapoint.run_scope import start_run
 
 PROFILE = "profile"
 HARVEST_CATALOG = "harvest_catalogs"
@@ -44,7 +46,16 @@ log = logging.getLogger(__name__)
 
 
 class FairDataPointCivityHarvester(CivityHarvester):
-    # The run the label caches are scoped to is set in the import stage (see CivityHarvester.import_stage).
+    # The jobs of this harvester set the run in the import stage (see CivityHarvester.import_stage), but a
+    # `dcat_rdf` source that parses with the FDP profile (`"profile": "fairdatapoint_dcat_ap"`) resolves the
+    # labels of a whole source in the gather stage of ckanext-dcat. That stage only tells the plugins which
+    # harvest job it is through this interface, so the hook below is the one place where the run is set for
+    # those jobs. Without it their label caches would outlive the job.
+    implements(IDCATRDFHarvester, inherit=True)
+
+    def before_download(self, url, harvest_job):
+        start_run(harvest_job.id)
+        return url, []
 
     @staticmethod
     def _request_timeout(harvest_config_dict):
