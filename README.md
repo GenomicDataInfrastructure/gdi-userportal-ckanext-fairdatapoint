@@ -81,9 +81,20 @@ dataset of another organization, or one that an active source imported (two sour
 never taken over; a dataset that nobody imported and that has the guid in the organization of the source (made by
 hand) cannot be told from the first case and is adopted.
 
-Datasets that were duplicated before this was in place stay duplicated. A query that lists them is in the upgrade
-notes of the docker stack. Clearing with `-k` (`-k 1`: the option takes a value, and any value turns it on, even
-`false`) keeps the current objects and avoids the question altogether.
+Datasets that were duplicated before this was in place stay duplicated, and nothing deletes them. This query lists the
+candidates: active packages with a `guid` extra and no current harvest object. It also matches datasets of sources whose
+history was cleared, so it is a list to review, not to delete. It is for CKAN 2.11 (`package_extra`); on CKAN 2.12 the
+extras move to a `package.extras` column.
+
+```sql
+SELECT p.id, p.name FROM package p
+JOIN package_extra e ON e.package_id = p.id AND e.key = 'guid' AND e.state = 'active'
+WHERE p.state = 'active' AND p.type = 'dataset'
+  AND NOT EXISTS (SELECT 1 FROM harvest_object o WHERE o.package_id = p.id AND o.current = true);
+```
+
+Clearing with `-k` (`-k 1`: the option takes a value, and any value turns it on, even `false`) keeps the current
+objects and avoids the question altogether.
 
 To run the harvester from the command line:
 
