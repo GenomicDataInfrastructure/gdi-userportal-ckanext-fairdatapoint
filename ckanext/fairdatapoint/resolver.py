@@ -7,12 +7,13 @@ import ipaddress
 import logging
 import re
 import socket
-from typing import Callable
+from typing import Callable, Sequence
 
 import requests
 from rdflib import RDFS, SDO, SKOS, Graph, Literal, URIRef
 from urllib.parse import urljoin, urlparse
 from ckanext.fairdatapoint.harvesters.config import get_bioportal_api_key
+from ckanext.fairdatapoint.languages import language_code, resolve_languages
 from ckanext.fairdatapoint.run_scope import run_store
 
 log = logging.getLogger(__name__)
@@ -20,19 +21,40 @@ log = logging.getLogger(__name__)
 
 # Default language for a label if it is not defined (Literal without language tag)
 DEFAULT_LABEL_LANG = "en"
-LANG_LIST = ["en", "nl"]
 # URIs that could not be loaded and are not tried again. Per harvest job (see `run_scope`), so
 # it is dropped with the job; only when no harvest job is known this set, which lives as long
 # as the process, is used.
 SKIP_URIS: set[str] = set()
 SKIP_URIS_STORE = "skip_uris"
-REQUEST_TIMEOUT = 100  # seconds
+# URIs that could not be loaded for a reason that may be gone next time (see `_is_transient`), per harvest job: a
+# host that hangs costs one timeout per job, not one per dataset. Without a job the resolver remembers them for the
+# dataset it works on; never in the process-wide set, which would keep a blip until the consumer restarts.
+UNREACHABLE_URIS_STORE = "unreachable_uris"
+# A label is best effort: a host that does not answer is given up on soon. (connect, read) in seconds
+REQUEST_TIMEOUT = (5, 10)
 MAX_REDIRECTS = 5
 REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
 
 
 class UnsafeUriError(ValueError):
     """A URI that label resolution must not request"""
+
+
+class _Transient:
+    """What a loader returns when the request failed in a way that says nothing about the label
+
+    Falsy like a failed load (`False` is the source not having the label), so a caller that only asks
+    whether the graph was loaded needs no change. See `_is_transient`.
+    """
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "TRANSIENT"
+
+
+TRANSIENT = _Transient()
 
 
 def _resolve_addresses(hostname: str, port: int) -> set[str]:
@@ -120,12 +142,9 @@ ICD10_URI_RE = re.compile(
 ICD10_CATEGORY_RE = re.compile(r"[A-Z]\d{2}")
 ICD10_BLOCK_RANGE_RE = re.compile(r"\(([A-Z]\d{2})-([A-Z]\d{2})\)")
 
-# DPV is published as versioned, non-content-negotiable GitHub Pages docs (the org
-# also moved from w3c.github.io to w3c-cg.github.io), but every term also has a
-# canonical https://w3id.org/dpv... identifier that *does* content-negotiate and
-# always resolves to the current DPV release. Doc-page URIs are rewritten to their
-# w3id.org equivalent so DPV terms resolve regardless of which GitHub Pages mirror
-# or version a harvested source happened to reference.
+# DPV terms are often referenced by their GitHub Pages doc URLs, which are versioned and do not
+# content-negotiate. Every term also has a canonical https://w3id.org/dpv... identifier that
+# does, and resolves to the current DPV release. Doc-page URIs are rewritten to that identifier.
 DPV_DOC_HOSTS = {"w3c.github.io", "w3c-cg.github.io"}
 DPV_DOC_PATH_RE = re.compile(r"^/dpv/(?P<version>[^/]+)/(?P<module>[^/]+)/?$")
 
@@ -213,6 +232,27 @@ def _skip_uris() -> set[str]:
     return SKIP_URIS if run_skip_uris is None else run_skip_uris
 
 
+def _is_transient_status(status_code: int) -> bool:
+    """Whether an HTTP status says nothing about the label: a server error, a request that timed out, a rate limit"""
+    return status_code >= 500 or status_code in (408, 429)
+
+
+def _is_transient(error: BaseException) -> bool:
+    """Whether a failed request may succeed when it is made again, as opposed to the source not having the label
+
+    A host that cannot be reached, a timeout and a server error say nothing about the label; a missing document
+    (404), a refusal or content that is no RDF do.
+    """
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return _is_transient_status(error.response.status_code)
+    return isinstance(error, (requests.ConnectionError, requests.Timeout))
+
+
+def _failed(error: BaseException) -> bool | _Transient:
+    """What a loader returns for a request that raised: `TRANSIENT`, or `False` for a label the source does not have"""
+    return TRANSIENT if _is_transient(error) else False
+
+
 def _canonicalize_uri(uri_str: str) -> str:
     """Rewrites `uri_str` via the first matching entry in `URI_CANONICALIZERS`.
 
@@ -260,8 +300,26 @@ class resolvable_label_resolver:
 
     def __init__(self) -> None:
         self.label_graph = Graph()
+        # `UNREACHABLE_URIS_STORE`, for the case that there is no harvest job: this resolver lives for one dataset
+        self.unreachable: set[str] = set()
 
-    def literal_dict_from_graph(self, subject: str | URIRef) -> dict:
+    def is_unreachable(self, uri: str | URIRef) -> bool:
+        """Whether loading `uri` failed in a way that says nothing about the label, so a missing label may be fetched later"""
+        uri_str = _canonicalize_uri(str(uri))
+        return uri_str in self.unreachable or uri_str in (run_store(UNREACHABLE_URIS_STORE, set) or ())
+
+    def _remember_failure(self, uri_str: str, skip_uris: set[str], outcome: object) -> None:
+        """A URI that did not load is not asked for again: by the harvest job, or for a transient failure also
+        without one, by this resolver"""
+        if outcome is not TRANSIENT:
+            skip_uris.add(uri_str)
+            return
+        job_store = run_store(UNREACHABLE_URIS_STORE, set)
+        (self.unreachable if job_store is None else job_store).add(uri_str)
+
+    def literal_dict_from_graph(
+        self, subject: str | URIRef, languages: Sequence[str] | None = None
+    ) -> dict:
         """Turns a Graph into a dictionary with key: language, value: label
 
         This function traverses Graph g to find the labels for a given subject.
@@ -278,14 +336,22 @@ class resolvable_label_resolver:
         }
         ```
 
-        Literals without a language tag are normalized to `DEFAULT_LABEL_LANG`. Only languages
-        present in `LANG_LIST` will be included; others are skipped. If there are multiple
-        labels for the same language the last one seen will overwrite the previous.
+        Literals without a language tag are normalized to `DEFAULT_LABEL_LANG`. A language tag is
+        reduced to its primary subtag, like the languages of the catalogue are (`language_code`):
+        `@nl-NL` and `@NL` are Dutch. Only the languages of the catalogue (`resolve_languages`) will
+        be included; others are skipped. Of one predicate that has several labels in a language, the
+        one tagged with the language itself (`@nl`) is kept over one with a region (`@nl-NL`); of
+        labels that rank alike the one with the lowest tag and then the lowest text, so that the
+        label does not depend on the order the graph is read in. A later predicate overwrites an
+        earlier one.
 
         Parameters
         ----------
         subject : str | URIRef
             subject for which the label is to be extracted
+        languages : Sequence[str], optional
+            The language codes to keep, default is those of the catalogue. A caller that works on a
+            whole dataset reads them once and hands them on.
 
         Returns
         -------
@@ -293,26 +359,37 @@ class resolvable_label_resolver:
             Dictionary containing labels with language as key, localized label as value
         """
         lang_dict = dict()
+        if languages is None:
+            languages = resolve_languages()
         subject = URIRef(_canonicalize_uri(str(subject)))
 
-        # I am aware the dictionary gets overwritten. I am assuming SKOS.prefLabel is the most
-        # "authortive" one and therefore it will overwrite the preceding labels.
+        # A later predicate overwrites an earlier one for the same language. SKOS.prefLabel comes
+        # last because it is the most authoritative label.
         for label_predicate in [SDO.name, RDFS.label, SKOS.prefLabel]:
             if (subject, label_predicate, None) in self.label_graph:
+                # The label of this predicate per language, with what ranks it
+                found: dict[str, tuple[tuple[bool, str, str], object]] = {}
                 # Check if it contains label_predicate for the subject
                 for x in self.label_graph.objects(
                     subject=subject,
                     predicate=label_predicate,
                 ):
-                    # Normalize missing language to DEFAULT_LABEL_LANG
-                    lang = x.language or DEFAULT_LABEL_LANG
+                    # Normalize missing language to DEFAULT_LABEL_LANG, and a regional tag to its language
+                    tag = x.language or DEFAULT_LABEL_LANG
+                    lang = language_code(tag)
                     # Only keep languages we explicitly support
-                    if lang in LANG_LIST:
-                        lang_dict[lang] = x.value
+                    if lang not in languages:
+                        continue
+                    # The plain tag first, then the lowest tag, then the lowest label: the label does not
+                    # depend on the order the graph hands its triples over in
+                    rank = (tag.lower() != lang, tag.lower(), str(x.value))
+                    if lang not in found or rank < found[lang][0]:
+                        found[lang] = (rank, x.value)
+                lang_dict.update({lang: value for lang, (_, value) in found.items()})
 
         return lang_dict
 
-    def _load_wikidata_graph(self, uri: str) -> bool:
+    def _load_wikidata_graph(self, uri: str) -> bool | _Transient:
         """Load RDF from Wikidata using Special:EntityData endpoint.
 
         Parameters
@@ -322,8 +399,9 @@ class resolvable_label_resolver:
 
         Returns
         -------
-        bool
-            True if successful, False otherwise
+        bool | _Transient
+            True if successful, False otherwise, `TRANSIENT` if the request failed in a way that says
+            nothing about the label
         """
         parsed_uri = urlparse(uri)
         entity_id = None
@@ -352,10 +430,12 @@ class resolvable_label_resolver:
             return True
         except Exception as e:
             log.warning("Error loading Wikidata URI %s: %s", uri, str(e))
-            return False
+            return _failed(e)
 
-    def _load_bioontology_graph(self, uri: str) -> bool:
-        """Load RDF from BioOntology API using JSON-LD format.
+    def _load_bioontology_graph(self, uri: str) -> bool | _Transient:
+        """Load RDF from the BioPortal (BioOntology) API using JSON-LD format.
+
+        Needs the ckanext.fairdatapoint.bioportal_api_key setting; without it the URI is not loaded.
 
         Parameters
         ----------
@@ -364,8 +444,9 @@ class resolvable_label_resolver:
 
         Returns
         -------
-        bool
-            True if successful, False otherwise
+        bool | _Transient
+            True if successful, False otherwise, `TRANSIENT` if the request failed in a way that says
+            nothing about the label
         """
         if "/ontology/" not in uri:
             log.warning("BioOntology URI does not contain '/ontology/': %s", uri)
@@ -392,10 +473,10 @@ class resolvable_label_resolver:
                 return True
             else:
                 log.error("Failed to fetch BioOntology data: %s", response.status_code)
-                return False
+                return TRANSIENT if _is_transient_status(response.status_code) else False
         except Exception as e:
             log.warning("Error loading BioOntology URI %s: %s", uri, str(e))
-            return False
+            return _failed(e)
 
     def _icd10_get(self, release: str, lang: str, endpoint: str, concept_id: str):
         """GET an endpoint of the public WHO ICD-10 browser."""
@@ -442,7 +523,7 @@ class resolvable_label_resolver:
         first, last = min(blocks, key=span)
         return f"{first}-{last}"
 
-    def _load_icd10_graph(self, uri: str) -> bool:
+    def _load_icd10_graph(self, uri: str) -> bool | _Transient:
         """Load the label of an ICD-10 code from the public WHO ICD-10 browser.
 
         ICD-10 URIs like http://icd.who.int/browse10/2019/en#/Y59.0 are links into a
@@ -459,8 +540,9 @@ class resolvable_label_resolver:
 
         Returns
         -------
-        bool
-            True if the label was added, False otherwise
+        bool | _Transient
+            True if the label was added, False otherwise, `TRANSIENT` if the request failed in a way that
+            says nothing about the label
         """
         match = ICD10_URI_RE.match(uri)
         if not match:
@@ -488,9 +570,9 @@ class resolvable_label_resolver:
             return False
         except Exception as e:
             log.warning("Error loading ICD-10 URI %s: %s", uri, str(e))
-            return False
+            return _failed(e)
 
-    def _load_generic_graph(self, uri: str) -> bool:
+    def _load_generic_graph(self, uri: str) -> bool | _Transient:
         """Load RDF from a generic HTTP URI with format negotiation.
 
         Attempts parsing with multiple formats: default (auto-detect),
@@ -503,8 +585,9 @@ class resolvable_label_resolver:
 
         Returns
         -------
-        bool
-            True if successful, False otherwise
+        bool | _Transient
+            True if successful, False otherwise, `TRANSIENT` if the request failed in a way that says
+            nothing about the label
         """
         try:
             headers = {
@@ -534,7 +617,7 @@ class resolvable_label_resolver:
             return False
         except Exception as e:
             log.warning("Error fetching URI %s: %s", uri, str(e))
-            return False
+            return _failed(e)
 
     def load_graph(self, uri: str | URIRef, empty_graph: bool = False) -> Graph:
         """Load RDF graph from a URI using appropriate method based on domain.
@@ -554,7 +637,7 @@ class resolvable_label_resolver:
         uri_str = _canonicalize_uri(str(uri))
         skip_uris = _skip_uris()
 
-        if uri_str in skip_uris:
+        if uri_str in skip_uris or self.is_unreachable(uri_str):
             return self.label_graph
 
         if empty_graph:
@@ -562,33 +645,32 @@ class resolvable_label_resolver:
             self.label_graph = Graph()
 
         try:
+            loader = self._load_generic_graph  # unless a custom loader matches, which is then the only one tried
             for matches, loader_name in CUSTOM_LOADERS:
                 if matches(uri_str):
                     loader = getattr(self, loader_name)
-                    if loader(uri_str):
-                        return self.label_graph
-                    skip_uris.add(uri_str)
-                    return self.label_graph
+                    break
 
-            # No custom loader matched, fall back to generic HTTP loading
-            if self._load_generic_graph(uri_str):
-                return self.label_graph
-            else:
-                skip_uris.add(uri_str)
-                return self.label_graph
+            outcome = loader(uri_str)
+            if not outcome:
+                self._remember_failure(uri_str, skip_uris, outcome)
 
         except Exception as e:
             log.warning("Error loading graph from %s: %s", uri_str, str(e))
-            skip_uris.add(uri_str)
+            self._remember_failure(uri_str, skip_uris, _failed(e))
         return self.label_graph
 
-    def load_and_translate_uri(self, subject_uri: str | URIRef) -> list[dict[str, str]]:
+    def load_and_translate_uri(
+        self, subject_uri: str | URIRef, languages: Sequence[str] | None = None
+    ) -> list[dict[str, str]]:
         """Loads the RDF graph for a given subject, extracts labels
 
         Parameters
         ----------
         subject_uri : str | URIRef
             Subject URI that the labels need to be extracted for
+        languages : Sequence[str], optional
+            The language codes to keep, default is those of the catalogue (see `literal_dict_from_graph`)
 
         Returns
         -------
@@ -600,11 +682,12 @@ class resolvable_label_resolver:
         # against the original, un-rewritten `subject_uri` below -- matching
         # whatever URI the harvested data actually references.
         self.load_graph(subject_uri)
-        translation_dict = self.literal_dict_from_graph(subject_uri)
+        # literal_dict_from_graph keeps the languages asked for (the catalogue's when none are given) only
+        translation_dict = self.literal_dict_from_graph(subject_uri, languages)
         ckan_translation_list = []
 
         """
-        Now turn the dictionary into CKAN format
+        Turn the dictionary into CKAN format
         It should be as follows:
 
         Parameters:
@@ -613,15 +696,13 @@ class resolvable_label_resolver:
         lang_code (string) - the language code of the translation, e.g. 'de'
         """
         for language, label in translation_dict.items():
-            # only append allowed languages
-            if language and language in LANG_LIST:
-                ckan_translation_list.append(
-                    {
-                        "term": str(subject_uri),
-                        "term_translation": label,
-                        "lang_code": language,
-                    }
-                )
+            ckan_translation_list.append(
+                {
+                    "term": str(subject_uri),
+                    "term_translation": label,
+                    "lang_code": language,
+                }
+            )
 
         return ckan_translation_list
 

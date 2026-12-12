@@ -14,21 +14,28 @@ from abc import abstractmethod
 
 import ckan.plugins.toolkit as toolkit
 from ckan import model
+import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
+from ckanext.dcat.harvesters.base import DCATHarvester
+from ckanext.dcat.harvesters.invalid_values import call_dropping_invalid_values
+# The key of the source configuration and how it is read are those of the DCAT RDF harvester: one setting
+# means the same in every harvester of the deployment. FDP drops a value on a create only (see import_stage).
+from ckanext.dcat.harvesters.rdf import DROP_INVALID_VALUES_KEY as DROP_INVALID_VALUES  # noqa: F401
+from ckanext.dcat.harvesters.rdf import drops_invalid_values
+from ckanext.dcat.metadata_profiles import MetadataProfileError
 from ckanext.fairdatapoint.harvesters.domain.identifier import Identifier
 from ckanext.fairdatapoint.run_scope import start_run
 from ckanext.harvest.harvesters import HarvesterBase
 from ckanext.harvest.model import HarvestObject
 from ckanext.harvest.model import HarvestObjectExtra as HOExtra
+from ckanext.harvest.model import HarvestSource
 
 ID = "id"
 
 log = logging.getLogger(__name__)
 
 _PACKAGE_NAME_KEY_VIOLATION_RE = re.compile(r'unique constraint "package_name_key"')
-
-RESOLVE_LABELS = "resolve_labels"
 
 # A new package's name is picked via a check-then-insert (see
 # HarvesterBase._gen_new_name): another harvest process can commit a package
@@ -49,9 +56,13 @@ class CivityHarvesterException(Exception):
     pass
 
 
+class HarvestSourceConfigError(ValueError):
+    """The configuration of a harvest source cannot be used (not JSON, not an object, a bad timeout)."""
+
+
 class CivityHarvester(HarvesterBase):
     """
-    A Harvester base class for multiple Civity harvesters. This class contains the harvester bookkeeping and delegates
+    A Harvester base class for multiple harvesters. This class contains the harvester bookkeeping and delegates
     the harvester specific work to a RecordProvider (to access records from a harvest source) and a
     RecordToPackageConverter to convert proprietary data from the harvest source to CKAN packages.
     """
@@ -83,7 +94,9 @@ class CivityHarvester(HarvesterBase):
               occur.
             - returning a list with all the ids of the created HarvestObjects.
             - to abort the harvest, create a HarvestGatherError and raise an
-              exception. Any created HarvestObjects will be deleted.
+              exception. Any created HarvestObjects will be deleted. Subclasses
+              may store the error and return None instead, which keeps a
+              ckanext-harvest gather consumer running.
 
         :param harvest_job: HarvestJob object
         :returns: A list of HarvestObject ids
@@ -114,9 +127,11 @@ class CivityHarvester(HarvesterBase):
 
             guids_in_harvest_set = set(guids_in_harvest)
 
-            new = guids_in_harvest_set - guids_in_db
+            # Lists in the sorted order: a set would lose it, and a dataset imported before the series it is
+            # in would be left without the link until the next harvest.
+            new = [guid for guid in guids_in_harvest if guid not in guids_in_db]
             delete = guids_in_db - guids_in_harvest_set
-            change = guids_in_db & guids_in_harvest_set
+            change = [guid for guid in guids_in_harvest if guid in guids_in_db]
 
             for guid in new:
                 existing = (
@@ -152,18 +167,15 @@ class CivityHarvester(HarvesterBase):
                     package_id=guids_to_package_ids[guid],
                     extras=[HOExtra(key="status", value="delete")],
                 )
-                # TODO
-                #  Deleted object is marked as not being current here already. When the actual deletion of the package
-                #  fails in the import stage, an orphan package will remain in existence and never be deleted.
-                model.Session.query(HarvestObject).filter_by(guid=guid).update(
-                    {"current": False}, False
-                )
+                # TODO: the old objects are marked not current already, so if deleting the package
+                # fails in the import stage, the package is orphaned and never deleted again.
+                # Only this source's objects: another source can hold the same guid.
+                model.Session.query(HarvestObject).filter_by(
+                    guid=guid, harvest_source_id=harvest_job.source.id
+                ).update({"current": False}, False)
                 obj.save()
                 result.append(obj.id)
 
-        # Why is this needed? An empty list seems a valid result of this stage. There is simply nothing to do
-        # if len(result) == 0:
-        #     result = None
 
         logger.debug("Finished gather_stage for job: [%r]", harvest_job)
 
@@ -178,24 +190,26 @@ class CivityHarvester(HarvesterBase):
             - saving the content in the provided HarvestObject.
             - creating and storing any suitable HarvestObjectErrors that may
               occur.
-            - returning True if everything is ok (ie the object should now be
-              imported), "unchanged" if the object didn't need harvesting after
-              all (ie no error, but don't continue to import stage) or False if
-              there were errors.
+            - returning True if everything is ok (the object should now be
+              imported) or False if there were errors.
 
         :param harvest_object: HarvestObject object
-        :returns: True if successful, 'unchanged' if nothing to import after
-                  all, False if not successful
+        :returns: True if successful, False if not successful
         """
 
         logger = logging.getLogger(__name__ + ".fetch_stage")
 
         logger.debug("Starting fetch_stage for harvest object [%s]", harvest_object.id)
 
-        self.setup_record_provider(
-            harvest_object.source.url,
-            self._get_harvest_config(harvest_object.source.config),
-        )
+        try:
+            self.setup_record_provider(
+                harvest_object.source.url,
+                self._get_harvest_config(harvest_object.source.config),
+            )
+        except (HarvestSourceConfigError, MetadataProfileError) as error:
+            # Raising would make ckanext-harvest redeliver the message instead of failing the object.
+            self._save_object_error(str(error), harvest_object)
+            return False
 
         # Check harvest object status
         status = self._get_object_extra(harvest_object, "status")
@@ -212,7 +226,7 @@ class CivityHarvester(HarvesterBase):
                 if record:
                     try:
                         # Save the fetch contents in the HarvestObject
-                        harvest_object.content = record  # TODO move JSON stuff to record provider for Gisweb harvester
+                        harvest_object.content = record
                         harvest_object.save()
                     except Exception as e:
                         self._save_object_error(
@@ -268,28 +282,22 @@ class CivityHarvester(HarvesterBase):
             - creating and storing any suitable HarvestObjectErrors that may
               occur.
             - creating the HarvestObject - Package relation (if necessary)
-            - returning True if the action was done, "unchanged" if the object
-              didn't need harvesting after all or False if there were errors.
+            - returning True if the action was done or False if there were errors.
 
-        NB You can run this stage repeatedly using 'paster harvest import'.
+        The stage can be run again on one harvest object with `ckan harvester import`.
 
         :param harvest_object: HarvestObject object
-        :returns: True if the action was done, "unchanged" if the object didn't
-                  need harvesting after all or False if there were errors.
+        :returns: True if the action was done, False if there were errors.
         """
 
         logger = logging.getLogger(__name__ + ".import_stage")
 
         logger.debug("Starting import stage for harvest_object [%s]", harvest_object.id)
 
-        self.setup_record_to_package_converter(
-            harvest_object.source.url,
-            self._get_harvest_config(harvest_object.source.config),
-        )
-
         status = self._get_object_extra(harvest_object, "status")
 
         if status == "delete":
+            # A delete needs no profile: it must not fail because the profile of the source is gone.
             # Delete package
             context = {
                 "model": model,
@@ -317,18 +325,31 @@ class CivityHarvester(HarvesterBase):
             return False
 
         try:
-            # Determine datatype
+            harvest_config = self._get_harvest_config(harvest_object.source.config)
+            self.setup_record_to_package_converter(harvest_object.source.url, harvest_config)
+        except (HarvestSourceConfigError, MetadataProfileError) as error:
+            # The profile of the source was retired or its configuration broken after the gather stage.
+            # Raising would make ckanext-harvest redeliver the message instead of failing the object.
+            self._save_object_error(str(error), harvest_object, "Import")
+            return False
+
+        try:
             identifier_harvest_object = Identifier(harvest_object.guid)
             datatype = identifier_harvest_object.get_id_type()
+            # Label caches of this harvest job are scoped to it, see run_scope
             start_run(harvest_object.harvest_job_id)
 
             if datatype == "dataset":
-                # Build mapping from dataseries GUID to package ID for all active dataset_series in the database
+                # Build mapping from dataseries GUID to package ID for the active dataset_series this source
+                # imported: a dataset is linked to the series of its own source only
                 series_results = model.Session.query(model.PackageExtra.value, model.Package.id) \
                     .join(model.Package) \
+                    .join(HarvestObject, HarvestObject.package_id == model.Package.id) \
                     .filter(model.PackageExtra.key == 'guid') \
                     .filter(model.Package.type == 'dataset_series') \
                     .filter(model.Package.state == 'active') \
+                    .filter(HarvestObject.harvest_source_id == harvest_object.harvest_source_id) \
+                    .distinct() \
                     .all()
                 series_mapping = {guid: {"id": series_id} for guid, series_id in series_results}
                 package_dict = self.record_to_package_converter.record_to_package(
@@ -338,6 +359,8 @@ class CivityHarvester(HarvesterBase):
                 package_dict = self.record_to_package_converter.record_to_package(
                     harvest_object.guid, str(harvest_object.content)
                 )
+            if not package_dict:
+                raise CivityHarvesterException("The record holds no {0}".format(datatype))
             package_dict.setdefault("extras", []).append({"key": "guid", "value": identifier_harvest_object.get_id_value()})
         except Exception as e:
             logger.error(
@@ -351,11 +374,28 @@ class CivityHarvester(HarvesterBase):
             )
             return False
 
-        if not package_dict:
-            return False
+        if status == "new":
+            adopted = self._find_package_to_adopt(harvest_object, identifier_harvest_object)
+            if adopted:
+                # What a source finds again after its harvest history was cleared: an update, not a second copy
+                logger.info(
+                    "Adopting the existing package [%s] for guid [%s] instead of creating one",
+                    adopted.name,
+                    harvest_object.guid,
+                )
+                status = "change"
+                harvest_object.package_id = adopted.id
 
-        # TODO Doesn't this mean a new name will be generated for each update? This should be a new which never ever
-        #  changes as long as the record in the harvester source does not change
+        # Only a new dataset is imported without the values CKAN rejects, and only when the source asks for it
+        drop_invalid_values = status == "new" and drops_invalid_values(harvest_config)
+
+        if status == "change":
+            # A dataset keeps its name, and with it its URL, for as long as it exists. Generating one again would
+            # count the dataset's own name as taken and number it, so every harvest would give it another name.
+            existing_package = model.Package.get(harvest_object.package_id)
+            if existing_package:
+                package_dict["name"] = existing_package.name
+
         logger.info(
             "Generating package name from title [{}]".format(package_dict["title"])
         )
@@ -408,7 +448,7 @@ class CivityHarvester(HarvesterBase):
         # Variable for the new or existing package ID
         package_id = None
 
-        # Separate Update of package and resources, for trigger reasons
+        # The package and its resources are saved in separate steps
         resources = package_dict.pop("resources")
 
         if status == "new":
@@ -418,14 +458,15 @@ class CivityHarvester(HarvesterBase):
                 package_dict[ID] = str(uuid.uuid4())
                 
             package_id = self._create_or_update_package(
-                package_dict, "create", context, harvest_object
+                package_dict, "create", context, harvest_object, drop_invalid_values
             )
 
         elif status == "change":
             # Updating existing package, if all is well...
             package_dict[ID] = harvest_object.package_id
 
-            # Update existing package
+            # Update existing package. Never without a value CKAN rejects: that would erase the value the
+            # dataset has already, so the object fails and the dataset stays as it was.
             package_id = self._create_or_update_package(
                 package_dict, "update", context, harvest_object
             )
@@ -433,20 +474,21 @@ class CivityHarvester(HarvesterBase):
         # In case of success (package_id is defined in that case), create the resources
         if package_id:
             if not self._create_resources(
-                resources, package_id, package_dict["title"], context, harvest_object
+                resources, package_id, package_dict["title"], context, harvest_object, drop_invalid_values
             ):
                 return False
         else:
             return False
 
-        # 🔧 Clear previous current HarvestObjects with the same GUID
+        # Clear previous current HarvestObjects with the same GUID
         model.Session.query(HarvestObject).filter(
             HarvestObject.guid == harvest_object.guid,
+            HarvestObject.harvest_source_id == harvest_object.harvest_source_id,
             HarvestObject.current == True,
             HarvestObject.id != harvest_object.id
         ).update({"current": False}, synchronize_session=False)
 
-        # ✅ Mark this object as current
+        # Mark this object as current
         harvest_object.current = True
         harvest_object.add()
 
@@ -456,8 +498,78 @@ class CivityHarvester(HarvesterBase):
         return True
 
 
+    # How the DCAT harvesters read the datasets with a `guid` extra, on every CKAN version
+    _read_datasets_from_db = DCATHarvester._read_datasets_from_db
+
+    def _find_package_to_adopt(self, harvest_object, identifier):
+        """
+        The active package this source has to update for a record that it has no current object for, or None.
+
+        A source that has no current object for a record takes the record for new. That is right for a record
+        the source never had, but not for a source whose harvest history was cleared
+        (``ckan harvester source clear-history`` without ``-k`` deletes every harvest object of the source and
+        keeps its datasets): a second package would be created next to the first, which no harvest updates or
+        deletes after that. The rules are those of the DCAT RDF harvester (ckanext-dcat ``_find_existing_package``):
+
+        - a package that an earlier object of this source points at is found first;
+        - else a package that has the record in its ``guid`` extra, is in the organization of the source and was
+          imported by no active source. A package of another organization, or one an active source imported (two
+          sources can publish the same record), is never taken over. A package nobody imported that has the guid
+          in the organization of the source (made by hand) cannot be told from the first case and is adopted.
+
+        Not the guid of the harvest object but the last value of it is what the ``guid`` extra holds (see
+        ``import_stage``), so that is what is looked up.
+        """
+        is_series = identifier.get_id_type() == "dataseries"
+
+        def of_the_type(packages):
+            if is_series:
+                return packages.filter(model.Package.type == "dataset_series")
+            return packages.filter(model.Package.type != "dataset_series")
+
+        imported = (
+            model.Session.query(HarvestObject.package_id)
+            .filter(HarvestObject.guid == str(harvest_object.guid))
+            .filter(HarvestObject.harvest_source_id == harvest_object.harvest_source_id)
+            .filter(HarvestObject.package_id.isnot(None))
+        )
+        own = of_the_type(
+            model.Session.query(model.Package)
+            .filter(model.Package.id.in_(imported))
+            .filter(model.Package.state == "active")
+        ).first()
+        if own:
+            return own
+
+        with_the_guid = [row.id for row in self._read_datasets_from_db(identifier.get_id_value())]
+        if not with_the_guid:
+            return None
+
+        source = model.Package.get(harvest_object.harvest_source_id)
+        organization = source.owner_org if source else None
+
+        # The flag is nullable and defaults to True: only an explicit False is a deleted source
+        of_active_sources = (
+            model.Session.query(HarvestObject.package_id)
+            .join(HarvestSource, HarvestSource.id == HarvestObject.harvest_source_id)
+            .filter(HarvestObject.package_id.isnot(None))
+            .filter(HarvestSource.active.isnot(False))
+        )
+        orphans = (
+            model.Session.query(model.Package)
+            .filter(model.Package.id.in_(with_the_guid))
+            .filter(model.Package.state == "active")
+            .filter(~model.Package.id.in_(of_active_sources))
+        )
+        if organization:
+            orphans = orphans.filter(model.Package.owner_org == organization)
+        else:
+            orphans = orphans.filter(sa.or_(model.Package.owner_org.is_(None), model.Package.owner_org == ""))
+
+        return of_the_type(orphans).first()
+
     def _create_or_update_package(
-        self, package_dict, create_or_update, context, harvest_object
+        self, package_dict, create_or_update, context, harvest_object, drop_invalid_values=False
     ):
         if "revision_id" in package_dict.keys():
             package_dict.pop("revision_id")
@@ -469,21 +581,37 @@ class CivityHarvester(HarvesterBase):
         # collide with itself.
         attempts = MAX_NAME_CONFLICT_RETRIES if is_create else 1
 
+        def save_reference():
+            harvest_object.package_id = package_dict[ID]
+            harvest_object.current = True
+            harvest_object.add()
+            model.Session.execute(
+                "SET CONSTRAINTS harvest_object_package_id_fkey DEFERRED"
+            )
+            model.Session.flush()
+
         for attempt in range(1, attempts + 1):
             if is_create:
                 # (Re)do the harvest object bookkeeping every attempt: the
                 # rollback below after a name conflict wipes out whatever was
                 # flushed here on a prior attempt.
-                harvest_object.package_id = package_dict[ID]
-                harvest_object.current = True
-                harvest_object.add()
-                model.Session.execute(
-                    "SET CONSTRAINTS harvest_object_package_id_fkey DEFERRED"
-                )
-                model.Session.flush()
+                save_reference()
 
             try:
-                result = toolkit.get_action(action)(context.copy(), package_dict)
+                if drop_invalid_values and is_create:
+                    # CKAN rolls back on a validation error, so a create redoes the bookkeeping.
+                    result, warning = call_dropping_invalid_values(
+                        toolkit.get_action(action),
+                        context,
+                        package_dict,
+                        before_retry=save_reference,
+                    )
+                else:
+                    result, warning = toolkit.get_action(action)(context.copy(), package_dict), None
+                if warning:
+                    # At once: the package is committed by now, and a later step that fails must not
+                    # take the note that it was stored without a value with it.
+                    self._save_object_error(warning, harvest_object, "Import")
                 log.info(
                     "Successful [%s] for package with id [%s]", create_or_update, result
                 )
@@ -535,17 +663,9 @@ class CivityHarvester(HarvesterBase):
         True if a `package_name_key` unique-constraint violation shows up
         anywhere in this exception's cause/context chain.
 
-        A chain walk is needed rather than a plain isinstance/errno check on
-        the top-level exception because the exact exception class that
-        surfaces a DB-level name collision can vary: a direct
-        `IntegrityError`, or something SQLAlchemy/CKAN wrapped around it
-        (e.g. a `PendingRollbackError` from another query hitting the same
-        already-aborted session), depending on what else touches the session
-        in between the conflicting insert and the exception actually
-        reaching us. Each node in the chain still has to actually be an
-        `IntegrityError` naming the `package_name_key` constraint, so an
-        unrelated failure that merely mentions that string isn't mistaken
-        for a name collision.
+        The collision can reach us wrapped in another exception, so every
+        exception in the cause/context chain is checked. A node only counts
+        when it is an `IntegrityError` for the `package_name_key` constraint.
         """
         seen = set()
         exc = error
@@ -559,11 +679,13 @@ class CivityHarvester(HarvesterBase):
         return False
 
     def _create_resources(
-        self, resource_dicts, package_id, package_title, context, harvest_object
+        self, resource_dicts, package_id, package_title, context, harvest_object, drop_invalid_values=False
     ):
         result = True
 
         for resource_dict in resource_dicts:
+            # Before the id is dropped below: it is what names a resource that has no name
+            resource_label = resource_dict.get("name") or resource_dict.get("id")
             if "id" in resource_dict.keys():
                 resource_dict.pop("id")
 
@@ -572,9 +694,16 @@ class CivityHarvester(HarvesterBase):
 
             resource_dict["package_id"] = package_id
             try:
-                resource_dict = toolkit.get_action("resource_create")(
-                    context.copy(), resource_dict
-                )
+                if drop_invalid_values:
+                    resource_dict, warning = call_dropping_invalid_values(
+                        toolkit.get_action("resource_create"), context, resource_dict
+                    )
+                else:
+                    resource_dict, warning = toolkit.get_action("resource_create")(context.copy(), resource_dict), None
+                if warning:
+                    self._save_object_error(
+                        "%s (resource %s)" % (warning, resource_label), harvest_object, "Import"
+                    )
                 log.info(
                     "Created resource with id [%s]",
                     resource_dict.get("id", "NO ID Found"),
@@ -584,6 +713,19 @@ class CivityHarvester(HarvesterBase):
                 self._save_object_error(
                     "Error creating resource [%s] for identifier [%s] [%r]"
                     % (package_title, harvest_object.id, e),
+                    harvest_object,
+                )
+                result = False
+            except Exception as e:
+                # Whatever else the action raises: out of the import stage it would be redelivered by
+                # ckanext-harvest and end as an errored object that says nothing. The package is stored by
+                # now, so this fails the object, with the dropped values saved above.
+                log.exception("Unexpected error creating resource [%s]", resource_label)
+                # The session may be left aborted by a failed flush; saving the error needs it usable
+                model.Session.rollback()
+                self._save_object_error(
+                    "Unexpected error creating resource [%s] for package [%s] and identifier [%s] [%r]"
+                    % (resource_label, package_title, harvest_object.id, e),
                     harvest_object,
                 )
                 result = False
@@ -653,12 +795,23 @@ class CivityHarvester(HarvesterBase):
     @staticmethod
     def _get_harvest_config(config_str):
         """
-        Loads the source configuration JSON object into a dict for convenient access
-        """
-        config_dict = {}
+        Loads the source configuration JSON object into a dict for convenient access.
 
-        if config_str:
+        Raises HarvestSourceConfigError when it is not a JSON object. A source saved before the
+        configuration was validated can hold anything, and every stage has to be able to report that
+        instead of raising out of a queue consumer.
+        """
+        if not config_str:
+            return {}
+
+        try:
             config_dict = json.loads(config_str)
+        except ValueError as error:
+            raise HarvestSourceConfigError(
+                "The configuration of the harvest source is not valid JSON: {0}".format(error)
+            )
+        if not isinstance(config_dict, dict):
+            raise HarvestSourceConfigError("The configuration of the harvest source must be a JSON object")
 
         return config_dict
 
@@ -672,50 +825,3 @@ class CivityHarvester(HarvesterBase):
             if extra.key == key:
                 return extra.value
         return None
-
-    def _get_template_package_dict(self, harvest_config_dict):
-        """
-        Get template package dictionary. This approach has the advantage that in case someone modifies the
-        schema, the harvester configuration can be left untouched without the harvester breaking. Disadvantage is
-        that there is a package which should never be shown to users.
-        TODO
-          is this the most convenient solution? Are there better alternatives which provide the same functionality
-          without the drawback of running the risk of the template showing up somewhere unexpectedly.
-        :param harvest_config_dict:
-        :return:
-        """
-        context = {
-            "user": self._get_user_name(),
-            "return_id_only": True,
-            "ignore_auth": True,
-        }
-
-        template_package_id = self._get_template_package_id(harvest_config_dict)
-        try:
-            result = toolkit.get_action("package_show")(
-                context.copy(), {"id": template_package_id}
-            )
-        except toolkit.ObjectNotFound as e:
-            log.error(
-                "Error looking up template package [%s]: [%s]",
-                template_package_id,
-                e.message,
-            )
-            result = None
-
-        return result
-
-    @staticmethod
-    def _get_template_package_id(harvest_config_dict):
-        """
-        Retrieves template package ID from harvest_config dictionary key 'template_package_id_id' if it exists
-        ex. {'template_package_id': 'template_for_rotterdam_dataplatform'}
-        """
-
-        if "template_package_id" in harvest_config_dict.keys():
-            result = harvest_config_dict.get("template_package_id", "template")
-        else:
-            result = "template"
-
-        return result
-

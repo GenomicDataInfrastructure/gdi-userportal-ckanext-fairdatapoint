@@ -56,6 +56,8 @@ def dummy_harvester():
     harvester._save_object_error = MagicMock()
     harvester._create_or_update_package = MagicMock(return_value="pkg-123")
     harvester._create_resources = MagicMock(return_value=True)
+    # The database is not asked for a package to adopt (see test_harvest_source_scope.py)
+    harvester._find_package_to_adopt = MagicMock(return_value=None)
     return harvester
 
 @pytest.fixture
@@ -318,10 +320,12 @@ def test_import_stage_dataset_links_to_existing_series(configurable_harvester, h
 
     with patch("ckanext.fairdatapoint.harvesters.civity_harvester.model.Session") as mock_session, \
          patch("ckanext.fairdatapoint.harvesters.civity_harvester.toolkit.get_action") as mock_get_action:
+        # Every step of the query hands the same mock on, so the mapping does not depend on how long the chain
+        # is: a chain the mock does not know would answer with an empty mock and an empty mapping.
         mock_query = MagicMock()
-        mock_query.join.return_value.filter.return_value.filter.return_value.filter.return_value.all.return_value = [
-            (dataseries_guid, "series-xyz")
-        ]
+        for step in ("join", "filter", "distinct"):
+            getattr(mock_query, step).return_value = mock_query
+        mock_query.all.return_value = [(dataseries_guid, "series-xyz")]
         mock_session.query.return_value = mock_query
 
         result = harvester.import_stage(harvest_object)
@@ -333,4 +337,8 @@ def test_import_stage_dataset_links_to_existing_series(configurable_harvester, h
         assert updated_pkg["id"] == "existing-dataset"
         # Ensure that only the dataset receives the in_series update
         assert dataseries_guid in updated_pkg["in_series"]
+        # The series the source imported are what the dataset is linked to, and only those of its own source
+        converter = harvester.record_to_package_converter.record_to_package
+        assert converter.call_args.kwargs["series_mapping"] == {dataseries_guid: {"id": "series-xyz"}}
+        assert any("harvest_source_id" in str(call.args[0]) for call in mock_query.filter.call_args_list)
         mock_session.commit.assert_called()

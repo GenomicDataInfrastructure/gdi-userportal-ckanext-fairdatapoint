@@ -11,6 +11,7 @@ underlying `IntegrityError` crash the harvest.
 from unittest.mock import MagicMock, patch
 
 import pytest
+from ckan.plugins import toolkit
 from sqlalchemy.exc import IntegrityError
 
 from ckanext.fairdatapoint.harvesters.civity_harvester import (
@@ -104,6 +105,42 @@ class TestCreatePackageRetriesOnNameConflict:
         # bookkeeping is redone for every attempt: the rollback after a
         # conflict wipes out whatever the previous attempt flushed.
         assert harvest_object.add.call_count == 2
+
+    def test_a_dropped_value_is_saved_once_when_the_retry_of_the_name_follows(
+        self, harvester, harvest_object, package_dict, context
+    ):
+        # The dropped value and the name conflict are both retries of the same create: the note of the dropped
+        # value belongs to the attempt that stored the package, not to every attempt.
+        package_dict["number_of_records"] = "lots"
+        calls = []
+
+        def package_create(ctx, pkg_dict):
+            calls.append(dict(pkg_dict))
+            if "number_of_records" in pkg_dict:
+                raise toolkit.ValidationError({"number_of_records": ["Invalid integer"]})
+            if len([call for call in calls if "number_of_records" not in call]) == 1:
+                raise _name_conflict()  # the first attempt that gets past validation
+            return {"id": pkg_dict["id"]}
+
+        with _patch_get_action(package_create), _patch_session(), patch.object(
+            harvester, "_gen_new_name", return_value="some-title1"
+        ), patch.object(harvester, "_save_object_error") as save_object_error:
+            result = harvester._create_or_update_package(
+                package_dict, "create", context, harvest_object, drop_invalid_values=True
+            )
+
+        assert result == {"id": "pkg-id"}
+        # with the value and without it, for each of the two names
+        assert [(call["name"], "number_of_records" in call) for call in calls] == [
+            ("some-title", True),
+            ("some-title", False),
+            ("some-title1", True),
+            ("some-title1", False),
+        ]
+        save_object_error.assert_called_once()
+        assert "number_of_records" in save_object_error.call_args[0][0]
+        # before the create and before the retry without the value, for each attempt
+        assert harvest_object.add.call_count == 4
 
     def test_gives_up_after_max_retries(
         self, harvester, harvest_object, package_dict, context

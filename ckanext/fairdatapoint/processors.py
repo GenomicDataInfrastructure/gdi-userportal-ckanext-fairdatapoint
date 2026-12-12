@@ -39,6 +39,7 @@ class FairDataPointRDFParser(RDFParser):
                 profile = profile_class(
                     graph=self.g, compatibility_mode=self.compatibility_mode
                 )
+                profile.keep_invalid_values = self.keep_invalid_values
                 profile.parse_dataset(catalog_dict, catalog_ref)
 
             yield catalog_dict
