@@ -12,6 +12,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [v1.8.0] - 2026-12-12
+
+### Added
+- feat: adopt the dataset a source already has for a record it finds again by @Quinten in 65b7b51
+- feat: resolve the labels of the terms the dataset schema marks by @Quinten in d03e6ac
+- feat: resolve labels in the form languages of the dataset schema by @Quinten in 3363064
+- feat: keep the datasets and series of each harvest source apart by @Quinten in 667f1a9
+- feat: import a harvested FDP dataset without the values CKAN rejects by @Quinten in a07fbbf
+- feat: log when a harvested dataset does not conform to its source's profile by @Quinten in 65407b0
+- feat: let a harvest source select its metadata profile by @Quinten in 90a4c83
+- feat: add an additive profile with the FAIR data point clean-up by @Quinten in a2dbc4c
+
+
+### Changed
+- ci: test against the dcat v2.6.1 release by @Bruno Pacheco in 0716110
+- ci: test against the dcat v2.6.1 release by @Bruno Pacheco in cbece2d
+- ci: test against the dcat v2.6.1 release by @Bruno Pacheco in 0b5cd9a
+- ci: test against the dcat v2.6.0 release by @Bruno Pacheco in cddeaa8
+- ci: test against the dcat v2.6.0 release by @Bruno Pacheco in 3e6ccc4
+- ci: test against the dcat v2.6.0 release by @Bruno Pacheco in 60ed0bf
+- docs: list the datasets that a cleared history duplicated by @Quinten in 5144e3b
+- test: guard the before_download hook with a real dcat_rdf gather by @Quinten in a6edb3c
+- Revert "refactor: remove the unused before_download hook of the FDP harvester" by @Quinten in 2bceb83
+- refactor: remove the unused before_download hook of the FDP harvester by @Quinten in 35a1aeb
+- docs: correct four comments and the README wording of the harvest source by @Quinten in 9777d3d
+- docs: bring the README versions, plugins and release steps in line with CI by @Quinten in e411af2
+- chore: point the package url at the GenomicDataInfrastructure repository by @Quinten in fe601be
+- refactor: remove the unused template package helpers by @Quinten in 67c83b5
+- docs: correct the README plugins, label and release sections by @Quinten in 2681ca2
+- docs: replace the CKAN template text in the plugin test docstring by @Quinten in 3be9034
+- refactor: take the default FDP request timeout from one constant by @Quinten in 60e320c
+- refactor: drop the redundant length check on parsed items by @Quinten in d8dfb29
+- refactor: use a raw string for the tag character pattern by @Quinten in b317e78
+- refactor: drop the unused RESOLVE_LABELS constant by @Quinten in d265d01
+- docs: say what the schema action, the warning and the label rules do by @Quinten in bf0963d
+- refactor: drop the unused tag sanitising method of the FDP profile by @Quinten in cb8966b
+- docs: correct what the profile docstring, the tests and the README say by @Quinten in a880036
+- test: cover the scope of a harvest source against the database by @Quinten in f19814f
+- test: expect the R8 contact point values as lists by @Quinten in e2cf3f6
+- docs: document the metadata_profile key of a harvest source by @Quinten in 82a7868
+- doc: update CHANGELOG.md for v1.7.4 by @LNDS-Sysadmins in 9c9892f
+- doc: update CHANGELOG.md for v1.7.3 by @LNDS-Sysadmins in f2ec48b
+
+
+### Fixed
+- fix: remember unreachable label hosts per harvest job, drop the schema heuristic by @Quinten in 338f031
+- fix: keep stored values and names, report conformance only in gdi-userportal by @Quinten in 2fe7aae
+- chore: fix a spacing typo and drop a TODO that names another harvester by @Quinten in fb6b043
+- chore: remove the debug script that prints records of three endpoints by @Quinten in 983449c
+- docs: fix CONTRIBUTING links, placeholders and PR template by @Quinten in e07aa83
+- docs: fix label, resolver and config comments and docstrings by @Quinten in 41e2ab8
+- refactor: fix the record provider's return type and method name by @Quinten in dd76c8d
+- fix: keep a failed label fetch out of the memory of the harvest job by @Quinten in 65e4257
+- fix: say when the form languages of the schema cannot be read by @Quinten in 644c3b7
+- fix: normalise label language tags and say when the schema marks nothing by @Quinten in 1944d38
+- fix: create series objects first and fail the object for a resource error by @Quinten in 08578c3
+- fix: reject a bad request timeout and parse with the resolved profile chain by @Quinten in f63495b
+- fix: report dropped values at once and fail an object for an unusable source by @Quinten in 6387ede
+- fix: keep a value that is not an integer so the import can report it by @Quinten in ab2405c
+
+
+### Removed
+- docs: remove the security reporting contact from CONTRIBUTING.md by @Quinten in 35d2b4c
+- docs: correct the harvester docstrings and remove dead comments by @Quinten in 5d9ccc3
+
+
+### Security
+- docs: align the security reporting note with ckanext-gdi-userportal by @Quinten in 9d80b40
+
+
 ## [v1.7.4] - 2026-10-24
 
 ### Fixed
