@@ -4,16 +4,25 @@
 from __future__ import annotations
 
 import logging
+from typing import Callable
 from urllib.parse import urlparse
 
 from ckan.plugins import toolkit
 from rdflib import URIRef
 
+from ckanext.fairdatapoint.languages import resolve_languages
 from ckanext.fairdatapoint.resolver import resolvable_label_resolver
 from ckanext.fairdatapoint.run_scope import forget_finished_runs, run_store
 
 log = logging.getLogger(__name__)
 
+# Registered by ckanext-gdi-userportal; called by name so that this extension needs no import of it.
+# It lists the terms of a dataset as the dataset schema marks them (the fields shown as a label), so the labels
+# stored at harvest are the ones the catalogue sends out. Without that extension the field lists below are used.
+TERMS_ACTION = "gdi_terms_to_translate"
+
+# Dataset fields whose values can be term URIs to resolve. Used when the dataset schema cannot
+# say which terms it shows as labels (see TERMS_ACTION).
 PACKAGE_REPLACE_FIELDS = [
     "access_rights",
     "applicable_legislation",
@@ -93,23 +102,27 @@ def _without_unavailable_languages(
 
 
 def _remember_unavailable_languages(
-        missing_languages: dict[str, set[str]], translations: list[dict[str, str]]
+        missing_languages: dict[str, set[str]],
+        translations: list[dict[str, str]],
+        is_unreachable: Callable[[str], bool] = lambda term: False,
 ) -> None:
-    """Remembers, for this run, the missing languages the source did not return"""
+    """Remembers, for this run, the missing languages the source did not return
+
+    A term whose label could not be fetched (the host did not answer, or answered with a server error) is not
+    remembered: that says nothing about the languages the source has, and the next dataset asks again.
+    """
     unavailable = run_store(UNAVAILABLE_LANGUAGES, dict)
     if unavailable is None:
         return
 
     for term, languages in missing_languages.items():
+        if is_unreachable(term):
+            continue
         returned = {t.get("lang_code") for t in translations if t.get("term") == term}
         not_returned = languages - returned
         if not_returned:
             unavailable.setdefault(term, set()).update(not_returned)
 
-
-# Languages to resolve labels in
-# TODO language codes should be dynamic
-RESOLVE_LANGUAGES = ("en", "nl")
 
 NESTED_FIELD_TRANSLATIONS = {
     "qualified_relation": {"role"},
@@ -123,7 +136,7 @@ NESTED_FIELD_TRANSLATIONS = {
 }
 
 
-def resolve_labels(package_dict: dict) -> int:
+def resolve_labels(package_dict: dict) -> int | None:
     """Resolves labels and updates the database
 
     Parameters
@@ -133,15 +146,18 @@ def resolve_labels(package_dict: dict) -> int:
 
     Returns
     -------
-    int
-        Number of successfully resolved labels, -1 if none needed to be resolved
+    int | None
+        Number of translations stored, 0 if none were stored, -1 if no term was
+        missing a language. None if CKAN reports an error while storing them.
 
     """
     translation_list = []
 
     total_terms = terms_in_package_dict(package_dict)
     forget_finished_runs()
-    all_missing_languages = get_missing_languages(total_terms)
+    # Read once for the dataset: a read is a call of the schema action, and the steps below must agree
+    languages = list(resolve_languages())
+    all_missing_languages = get_missing_languages(total_terms, languages)
     missing_languages = _without_unavailable_languages(all_missing_languages)
     if len(missing_languages) < len(all_missing_languages):
         log.debug(
@@ -149,48 +165,41 @@ def resolve_labels(package_dict: dict) -> int:
             len(all_missing_languages) - len(missing_languages),
         )
 
-    if missing_languages:
-        resolver = resolvable_label_resolver()
-
-        for term in missing_languages:
-            extra_translations = resolver.load_and_translate_uri(term)
-            translation_list.extend(extra_translations)
-
-        _remember_unavailable_languages(missing_languages, translation_list)
-
-        # Check if there is actually translations in the list
-        if translation_list:
-            # term_translation_update is a privileged function
-            # Thank god CKAN is like Hollywood OS and we can just override
-            # Only store the languages a term is missing: a translation that is already
-            # known (and possibly curated) is left as it is.
-            filtered_translation_list = [
-                t
-                for t in translation_list
-                if t.get("lang_code") in missing_languages.get(t.get("term"), ())
-            ]
-
-            if not filtered_translation_list:
-                return 0
-
-
-            updated_labels = toolkit.get_action("term_translation_update_many")(
-                {"ignore_auth": True, "defer_commit": True},
-                {"data": filtered_translation_list},
-            )
-
-            if "success" not in updated_labels:
-                log.error("Error updating labels: %s", updated_labels)
-            else:
-                return len(filtered_translation_list)
-        else:
-            return 0
-    else:
+    if not missing_languages:
         return -1
+
+    resolver = resolvable_label_resolver()
+
+    for term in missing_languages:
+        extra_translations = resolver.load_and_translate_uri(term, languages)
+        translation_list.extend(extra_translations)
+
+    _remember_unavailable_languages(missing_languages, translation_list, resolver.is_unreachable)
+
+    # Only store the languages a term is missing: a translation that is already
+    # known (and possibly curated) is left as it is.
+    filtered_translation_list = [
+        t
+        for t in translation_list
+        if t.get("lang_code") in missing_languages.get(t.get("term"), ())
+    ]
+    if not filtered_translation_list:
+        return 0
+
+    # ignore_auth is set because the harvest runs without a user context.
+    updated_labels = toolkit.get_action("term_translation_update_many")(
+        {"ignore_auth": True, "defer_commit": True},
+        {"data": filtered_translation_list},
+    )
+
+    if "success" not in updated_labels:
+        log.error("Error updating labels: %s", updated_labels)
+        return None
+    return len(filtered_translation_list)
 
 
 def get_missing_languages(
-        terms: list[str], languages: list[str] = RESOLVE_LANGUAGES
+        terms: list[str], languages: list[str] | None = None
 ) -> dict[str, set[str]]:
     """Gets, per term, the languages CKAN has no translation for yet
 
@@ -202,7 +211,8 @@ def get_missing_languages(
     terms : list[str]
         List of labels that harvested, that need to be checked if they are resolved
     languages : list[str], optional
-        List of language codes that need to be resolved, default is 'en' and 'nl'.
+        List of language codes that need to be resolved, default is the languages of the catalogue
+        (`resolve_languages`: 'en', 'nl' and the form languages of the dataset schema).
 
     Returns
     -------
@@ -210,6 +220,7 @@ def get_missing_languages(
         Terms that are missing a translation, with the language codes they are missing.
         Terms that are known in every language are not included.
     """
+    languages = list(languages) if languages is not None else list(resolve_languages())
     term_set = set(terms)
 
     translation_table = toolkit.get_action("term_translation_show")(
@@ -229,7 +240,7 @@ def get_missing_languages(
 
 
 def get_list_unresolved_terms(
-        terms: list[str], languages: list[str] = RESOLVE_LANGUAGES
+        terms: list[str], languages: list[str] | None = None
 ) -> list[str]:
     """This function gets a list of terms not fully known by CKAN, based on an input list
 
@@ -240,7 +251,7 @@ def get_list_unresolved_terms(
     terms : list[str]
         List of labels that harvested, that need to be checked if they are resolved
     languages : list[str], optional
-        List of language codes that need to be resolved, default is 'en' and 'nl'.
+        List of language codes that need to be resolved, default is the languages of the catalogue.
 
     Returns
     -------
@@ -266,7 +277,7 @@ def _is_absolute_uri(uri: str) -> bool:
     Returns
     -------
     bool
-        True if resolvale URI, False if not
+        True if resolvable URI, False if not
     """
     try:
         # If URI cannot be parsed we can safely assume it's invalid
@@ -326,8 +337,43 @@ def _select_and_append_values(data_item: dict, fields_list: list, term_list: lis
             term_list = _collect_values_for_field(key, value, term_list)
     return term_list
 
+def _terms_from_schema(package_dict: dict) -> list[str] | None:
+    """The terms the dataset schema says have a label, or None when that cannot be asked.
+
+    None means that the extension that knows the schema is not installed or did not answer; the harvest
+    must go on with the field lists of this extension then.
+    """
+    try:
+        action = toolkit.get_action(TERMS_ACTION)
+    except Exception:  # not registered (KeyError), or no CKAN app to ask
+        return None
+    try:
+        terms = action({"ignore_auth": True}, {"package": package_dict})["terms"]
+    except Exception as error:
+        log.warning("Could not ask which terms of the dataset have a label, using the field lists: %s", error)
+        return None
+    if not isinstance(terms, list):
+        return None
+    return [term for term in terms if isinstance(term, str)]
+
+
 def terms_in_package_dict(package_dict: dict) -> list[str]:
-    """Extracts list of all terms (including nested) from the dict that could theoretically be resolved as URIs"""
+    """Extracts list of all terms (including nested) from the dict that could theoretically be resolved as URIs
+
+    The terms are the values of the fields the dataset schema shows as a label (ckanext-gdi-userportal). That
+    answer is final, also when it is empty: a schema that marks nothing means that no label is resolved. Only
+    when the schema cannot be asked (the action is not there, raises, or answers with no list) the frozen field
+    lists of this module are used.
+    """
+    schema_terms = _terms_from_schema(package_dict)
+    if schema_terms is not None:
+        return [term for term in schema_terms if _is_absolute_uri(term)]
+
+    return _terms_from_field_lists(package_dict)
+
+
+def _terms_from_field_lists(package_dict: dict) -> list[str]:
+    """The terms of a dataset from the field lists of this extension, which need no dataset schema."""
     term_list = []
     term_list = _select_and_append_values(package_dict, PACKAGE_REPLACE_FIELDS, term_list)
     resources = package_dict.get("resources")

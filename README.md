@@ -11,7 +11,7 @@ SPDX-License-Identifier: CC-BY-4.0
 [![Release](https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint/actions/workflows/release.yml/badge.svg)](https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint/actions/workflows/release.yml)
 [![Main](https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint/actions/workflows/main.yml/badge.svg)](https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint/actions/workflows/main.yml)
 [![GitHub contributors](https://img.shields.io/github/contributors/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint)](https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint/graphs/contributors)
-[![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](code_of_conduct.md)
+[![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](CODE_OF_CONDUCT.md)
 
 # ckanext-fairdatapoint
 
@@ -21,43 +21,108 @@ CKAN harvester for [FAIR Data Point](https://www.fairdatapoint.org/). Contains a
 
 The harvester runs in three stages. Each of these stages can be modified.
 
- 1. Gather stage. The gather stage uses the FairDataPointRecordProvider which implements the IRecordProvider interface to create a list of identifiers of the objects which should be included in the harvest. In case of a FAIR data point, this list includes catalogs and datasets. In the future, collections could be added;
- 2. Fetch stage. The fetch stage downloads the actual source data. In this phase, additional data from other sources may be included to better suit the DCAT profile as expected by CKAN;
- 3. Import stage. The import stage does the actual import. How the RDF from the FAIR data point is mapped to CKAN packages and resources is determined by so-called application profiles. In case of a FAIR data point which uses custom fields, a profile must be created. A profile can be defined as a Python class in the ckanext.fairdatapoint.profiles.py file. The new profile must be registered in the [ckan.rdf.profiles] section of setup.py. What profile is being used for a particular is determined by the harvester configuration.
+ 1. Gather stage. The gather stage uses the FairDataPointRecordProvider (`ckanext/fairdatapoint/harvesters/domain/fair_data_point_record_provider.py`) to create a list of identifiers of the objects which should be included in the harvest. In case of a FAIR data point, this list includes catalogs and datasets. In the future, collections could be added;
+ 2. Fetch stage. The fetch stage downloads the RDF of each record. The record provider then adds the information of the record's distributions and of its contact point to the graph, so the import sees one self-contained record;
+ 3. Import stage. The import stage does the actual import. How the RDF from the FAIR data point is mapped to CKAN packages and resources is determined by so-called application profiles. In case of a FAIR data point which uses custom fields, a profile must be created. A profile can be defined as a Python class in `ckanext/fairdatapoint/profiles.py`. The new profile must be registered in the `[ckan.rdf.profiles]` section of `setup.py`. Which profile is used for a particular source is determined by the harvester configuration.
 
-``
+### Selecting the metadata profile of a source
+
+A harvest source picks one of the metadata profiles the deployment enables (`GDI_METADATA_PROFILES`; see
+`docs/metadata-profiles.md` in `gdi-userportal-ckan-docker`) in its configuration:
+
+```json
 {
- "profiles": "fairdatapoint_dcat_ap"
+ "metadata_profile": "healthdcat_r8"
 }
-``
+```
 
-To run the harvester from the command line:
+- Absent, `null` or empty: the main profile of the deployment.
+- A profile that is not enabled, or an RDF profile that is not installed, is rejected when the source is saved (the
+  message names the enabled profiles). One that is retired or removed afterwards fails the harvest job with a gather
+  error, with no fallback to the main profile. The same goes for a source configuration that is not a JSON object
+  (a source saved before this was checked) and for a `request_timeout` that is not an integer, which is also rejected
+  when the source is saved. An object that was queued before the profile went away fails with an import error; deletes
+  still run, because they need no profile. A source configuration that is not a JSON object or has a `request_timeout`
+  that is not an integer also fails the object in the fetch stage.
+- The FAIR data point clean-up (tags, labels) runs whichever profile is selected. `gdi_current` already includes it
+  (`fairdatapoint_dcat_ap`); for other profiles `fairdatapoint_additive` is added after the profile's own RDF profiles.
+- A value CKAN rejects (for example a `number_of_records` that is not a number) fails the object with CKAN's error,
+  and what is stored stays as it was. A source that sets `"drop_invalid_values": true` imports a **new** dataset
+  without such a value instead; each dropped value is saved as an error of the harvest object, as soon as it is
+  dropped, and ckanext-harvest has no warning level, so such a dataset counts as errored in the harvest report. An
+  update never drops a value, whatever the setting: that would erase the value the dataset already has. A resource
+  that cannot be created fails the object with that error, whatever it is, and the resources after it are still
+  created.
+- A dataset keeps the name it was created with, and so its URL, however often it is harvested. Its title may change;
+  its name does not.
+- Where the conformance of a dataset to a metadata profile is shown: ckanext-gdi-userportal computes it on demand (the
+  dataset page, the search badge, a report for sysadmins and `ckan profiles conformance`). The harvester does not
+  report it.
+- A dataset is linked to the dataset series that the same source imported. A series that this source has not imported
+  yet, or at all, is named in a WARNING in the log, and the link is made on the harvest that finds the series.
 
-``
-ckan --config=<full path to CKAN ini-file> harvester run-test <id of harvester>
-``
+The older `profile` key is legacy but still supported, as an explicit override. It is a chain of RDF profile names
+separated by spaces or commas (for example `"fairdatapoint_dcat_ap euro_dcat_ap_nl"`), read the way ckanext-dcat reads
+it, and no profile is added to it. Setting both `metadata_profile` and `profile` is rejected, and `profile` is checked
+against the installed RDF profiles when the source is saved. A deployment that enables a metadata profile other than
+`gdi_current` gets a WARNING in the gather stage for each source that still uses `profile`.
 
-To rebuiod the index in case it is not automatically update after clearing all packages from a harvester:
+Moving a source from `profile` to `metadata_profile` is not neutral. With `"profile": "fairdatapoint_dcat_ap"`
+the source is parsed with that one RDF profile; with `"metadata_profile": "gdi_current"` (or no key at all) it is
+parsed with `fairdatapoint_dcat_ap` **and** `euro_dcat_ap_nl`. Re-harvest and compare before moving a source.
 
-``
+### Clearing the harvest history
+
+`ckan harvester source clear-history <SOURCE_ID_OR_NAME>` deletes every harvest object of a source and keeps its
+datasets. The next harvest takes each record for new. Such a record is **adopted**, as the DCAT RDF harvester of
+ckanext-dcat does: an existing dataset that has the record in its `guid` extra, is in the organization of the source
+and was imported by no active source is updated, with its name kept, instead of being created a second time. A
+dataset of another organization, or one that an active source imported (two sources can publish the same record), is
+never taken over; a dataset that nobody imported and that has the guid in the organization of the source (made by
+hand) cannot be told from the first case and is adopted.
+
+Datasets that were duplicated before this was in place stay duplicated, and nothing deletes them. This query lists the
+candidates: active packages with a `guid` extra and no current harvest object. It also matches datasets of sources whose
+history was cleared, so it is a list to review, not to delete. It is for CKAN 2.11 (`package_extra`); on CKAN 2.12 the
+extras move to a `package.extras` column.
+
+```sql
+SELECT p.id, p.name FROM package p
+JOIN package_extra e ON e.package_id = p.id AND e.key = 'guid' AND e.state = 'active'
+WHERE p.state = 'active' AND p.type = 'dataset'
+  AND NOT EXISTS (SELECT 1 FROM harvest_object o WHERE o.package_id = p.id AND o.current = true);
+```
+
+Clearing with `-k` (`-k 1`: the option takes a value, and any value turns it on, even `false`) keeps the current
+objects and avoids the question altogether.
+
+To run a harvest source from the command line:
+
+```bash
+ckan --config=<full path to CKAN ini-file> harvester job <source id>
+```
+
+Use `harvester job` rather than `harvester run-test`: `run-test` runs the stages in the CLI process, next to the
+gather and fetch consumers that are already running, and the two race each other.
+
+To rebuild the index in case it is not automatically updated after clearing all packages from a harvester:
+
+```bash
 ckan --config=<full path to CKAN ini-file> search-index rebuild
-``
+```
 
-For more information got to [GDI harvester information](https://genomicdatainfrastructure.github.io/gdi-userportal-docs/docs/ckan/harvester/)
+For more information go to [GDI harvester information](https://genomicdatainfrastructure.github.io/gdi-userportal-docs/docs/ckan/harvester/)
 
 ## Requirements
 
 Compatibility with core CKAN versions:
 
-| CKAN version    | Compatible? |
-|-----------------|-------------|
-| 2.10            | tested      |
+| CKAN version    | Compatible?                    |
+|-----------------|--------------------------------|
+| 2.11            | tested (CI runs on 2.11)       |
+| 2.10 and older  | not tested                     |
 
 ## Installation
-
-**TODO:** Add any additional install steps to the list below.
-   For example installing any non-Python dependencies or adding any required
-   config settings.
 
 To install gdi-userportal-ckanext-fairdatapoint:
 
@@ -67,14 +132,17 @@ To install gdi-userportal-ckanext-fairdatapoint:
 
 2. Clone the source and install it on the virtualenv
 
-    git clone <https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint.git>
+    git clone https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint.git
     cd gdi-userportal-ckanext-fairdatapoint
     pip install -e .
- pip install -r requirements.txt
+    pip install -r requirements.txt
 
-3. Add `fairdatapoint` to the `ckan.plugins` setting in your CKAN
-   config file (by default the config file is located at
-   `/etc/ckan/default/ckan.ini`).
+3. Add the plugins to the `ckan.plugins` setting in your CKAN config file (by default
+   `/etc/ckan/default/ckan.ini`):
+
+   - `fairdatapointharvester`: the FAIR data point harvester. Required to harvest.
+   - `fairdatapoint`: registers the template, public and fanstatic directories of the extension with CKAN. They are
+     empty at the moment, so the harvester works without it.
 
 4. Restart CKAN. For example if you've deployed CKAN with Apache on Ubuntu:
 
@@ -87,8 +155,8 @@ To install gdi-userportal-ckanext-fairdatapoint:
 There is a setting `ckanext.fairdatapoint.harvest_catalogs`. Default is `false`. If set to `true`,
 CKAN will harvest catalogs as datasets.
 
-The setting can be overriden in the harvester profile, by setting `"harvest_catalogs": "true"` or
-`"harvest_catalogs": "false"` in the harvester configuration JSON.
+The setting can be overridden per harvest source, by setting `"harvest_catalogs": "true"` or
+`"harvest_catalogs": "false"` in the configuration JSON of the harvest source.
 
 ### Request timeout
 
@@ -100,12 +168,39 @@ The setting can be overridden per harvester source by adding
 
 ### Label resolving
 
-The harvester supports the resolving of labels for fields defined as a (resolvable) URI. Examples of
-this include Wikidata entities. There is a setting `ckanext.fairdatapoint.resolve_labels`. Default
-is `true`, but you can disable it globally by explicitly setting it to `false`.
+Labels are always resolved: for each URI-valued term of a dataset that has no label yet in a language, the
+harvester loads the label from the URI's source and stores it as a CKAN translation. There is no switch to
+turn this off.
 
-The setting can be overriden in the harvester profile, by setting `"resolve_labels": "true"` or
-`"resolve_labels": "false"` in the harvester configuration JSON.
+The resolvers, chosen by the URI's host:
+
+- Wikidata entities (`wikidata.org` URIs), read from the Wikidata entity RDF.
+- BioOntology URIs (`bioontology.org`), read from the BioOntology API. The API needs the BioPortal key set
+  with `ckanext.fairdatapoint.bioportal_api_key`; without it these URIs are not loaded.
+- ICD-10 URIs (`http://icd.who.int/browse10/...`), read from the public WHO ICD-10 browser.
+- DPV doc pages (`w3c.github.io` and `w3c-cg.github.io` URIs), rewritten to their `w3id.org` identifier first.
+- Any other `http(s)` URI, loaded by content negotiation.
+
+Which values of a dataset are looked up is decided by the dataset schema, through the action
+`gdi_terms_to_translate` of ckanext-gdi-userportal: the values of the fields that the catalogue shows as a
+label, so every label it sends out is stored. A deployment without that extension uses the field lists in
+`ckanext/fairdatapoint/labels.py`. The answer of the action is final when it is a list: a dataset schema that marks no field to translate
+(an empty list) means that no label is resolved. When the action is not installed, raises (a WARNING says so) or does not
+answer with a list of terms, the field lists are used. Those lists are a fallback for deployments whose
+ckanext-gdi-userportal does not have the action yet: they are frozen, and go once the action is in a release of it.
+The action raises when the dataset schema cannot be read, so a schema that is unavailable is never taken for one that
+marks nothing.
+
+The labels are stored in English, Dutch and every other language the dataset schema offers in its form
+(`form_languages`); no setting of this extension is needed for that. When the schema action fails, English and Dutch
+are used and a WARNING says so. A language tag of a source counts as its primary language: `@nl-NL`, `@NL` and `@nl`
+are all Dutch (and `pt-BR` and `pt-PT` are one language). Of several labels in a language the one tagged `@nl` is kept
+over one with a region, and of labels that rank alike the one with the lowest tag and then the lowest text, so the
+label does not depend on the order the source lists them in. The languages are read once for each dataset.
+
+A label that cannot be fetched because the host does not answer (no connection, a timeout, a server error) is asked
+for again for the next dataset. A label the source does not have (not found, refused, not RDF) is not asked for again
+in the same harvest run.
 
 ## Developer installation
 
@@ -114,58 +209,53 @@ do:
 
     git clone https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-fairdatapoint.git
     cd gdi-userportal-ckanext-fairdatapoint
-    python setup.py develop
+    pip install -e .
     pip install -r dev-requirements.txt
 
-Fairdatapoint plugin depends on `ckanext-scheming`, `ckanext-harvester` and `ckanext-dcat`. Make sure these are installed,
-otherwise run:
+Fairdatapoint plugin depends on `ckanext-scheming`, `ckanext-harvest` and `ckanext-dcat` (the
+[GDI User Portal fork](https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-dcat), not the upstream
+one). Make sure these are installed, otherwise run:
 
 ```commandline
-pip install -e 'git+https://github.com/ckan/ckanext-scheming.git@release-3.0.0#egg=ckanext-scheming[requirements]'
-pip install -e 'git+https://github.com/ckan/ckanext-harvest.git@v1.6.0#egg=ckanext-harvest[requirements]'
-pip install -e 'git+https://github.com/ckan/ckanext-dcat.git@v2.2.0#egg=ckanext-dcat'
-pip install -r https://raw.githubusercontent.com/ckan/ckanext-dcat/v2.2.0/requirements.txt
+pip install -e 'git+https://github.com/ckan/ckanext-scheming.git@release-3.1.0#egg=ckanext-scheming[requirements]'
+pip install -e 'git+https://github.com/ckan/ckanext-harvest.git@v1.6.1#egg=ckanext-harvest[requirements]'
+pip install -e 'git+https://github.com/GenomicDataInfrastructure/gdi-userportal-ckanext-dcat.git@v2.5.1#egg=ckanext-dcat'
+pip install -r "${PIP_SRC:-$VIRTUAL_ENV/src}/ckanext-dcat/requirements.txt"
 ```
+
+The tests of CI also install `ckanext-fluent` (the latest version, from GitHub, with its `requirements.txt`).
+
+These are the versions that the tests of CI install (`.github/workflows/test.yml`); take them from there if they
+have moved on. The metadata profiles described above need a release of the dcat fork that has them.
 
 ## Tests
 
 To run the tests go to [GDI harvester test information](https://genomicdatainfrastructure.github.io/gdi-userportal-docs/developer-guide/ckan/extension-local-setup-and-testing/)
 
+The tests need a CKAN database configured in `test.ini`. From the repository root, with the development
+requirements installed:
+
+```bash
+pytest --ckan-ini=test.ini ckanext/fairdatapoint
+```
+
+CI runs the same command (`.github/workflows/test.yml`).
+
 ## Releasing a new version of ckanext-fairdatapoint
 
-If ckanext-fairdatapoint should be available on PyPI you can follow these steps to publish a new version:
+Releases are made by the `Publish release` workflow (`.github/workflows/release.yml`), which is started by hand
+from the Actions tab with a version increment (`major`, `minor` or `patch`):
 
-1. Update the version number in the `setup.py` file. See [PEP 440](http://legacy.python.org/dev/peps/pep-0440/#public-version-identifiers) for how to choose version numbers.
+1. It runs an OSS Review Toolkit scan of the dependencies and stops when that reports issues.
+2. It takes the latest tag (`vMAJOR.MINOR.PATCH`), increments the chosen part and pushes the new tag.
+3. It creates a GitHub release for the new tag with generated release notes.
+4. It opens a pull request (`chore/<tag>`) that adds the release to `CHANGELOG.md`.
 
-2. Make sure you have the latest version of necessary packages:
-
-    pip install --upgrade setuptools wheel twine
-
-3. Create a source and binary distributions of the new version:
-
-       python setup.py sdist bdist_wheel && twine check dist/*
-
-   Fix any errors you get.
-
-4. Upload the source distribution to PyPI:
-
-       twine upload dist/*
-
-5. Commit any outstanding changes:
-
-       git commit -a
-       git push
-
-6. Tag the new release of the project on GitHub with the version number from
-   the `setup.py` file. For example if the version number in `setup.py` is
-   0.0.1 then do:
-
-       git tag 0.0.1
-       git push --tags
+The tag is the version of a release. The `version` in `setup.py` is not changed by the workflow and does not follow it.
 
 ## License
 
-This work is licensed under multiple licenses. Because keeping this section up-to-date is challenging, here is a brief summary as of January 2024:
+This work is licensed under multiple licenses. Because keeping this section up-to-date is challenging, here is a brief summary:
 
 - All original source code is licensed under [AGPL](./LICENSES/AGPL-3.0-only.txt).
 - All documentation is licensed under [CC-BY-4.0](./LICENSES/CC-BY-4.0.txt).
